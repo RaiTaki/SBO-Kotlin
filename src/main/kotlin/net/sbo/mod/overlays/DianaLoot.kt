@@ -1,47 +1,64 @@
 package net.sbo.mod.overlays
 
-import net.sbo.mod.settings.categories.Diana
-import net.sbo.mod.utils.overlay.Overlay
-import net.sbo.mod.utils.overlay.OverlayTextLine
-import net.minecraft.util.Formatting.*
-import net.sbo.mod.SBOKotlin.mc
-import net.sbo.mod.utils.Helper
-import net.sbo.mod.utils.Helper.calcPercentOne
-import net.sbo.mod.utils.Helper.removeFormatting
+import net.minecraft.ChatFormatting.*
+import net.minecraft.world.item.ItemStack
+import net.sbo.guilib.core.dsl.NodeBuilder
+import net.sbo.mod.SBO.mc
+import net.sbo.mod.config.nextOption
+import net.sbo.mod.diana.tracker.Tracker
+import net.sbo.mod.guis.ConfirmGui
+import net.sbo.mod.overlays.OverlayUtils.LootItemData
+import net.sbo.mod.partyfinder.StatReporter
+import net.sbo.mod.settings.categories.Trackers
+import net.sbo.mod.diana.DianaRates.calcPercentOneReflectively
+import net.sbo.mod.utils.TextUtil.removeFormatting
 import net.sbo.mod.utils.SboTimerManager
-import net.sbo.mod.utils.data.DianaTracker
-import net.sbo.mod.utils.data.SboDataObject.SBOConfigBundle
+import net.sbo.mod.utils.chat.Chat
+import net.sbo.mod.utils.data.configs.diana.DianaTracker
+import net.sbo.mod.utils.data.DataManager
 import net.sbo.mod.utils.events.Register
 import net.sbo.mod.utils.events.annotations.SboEvent
 import net.sbo.mod.utils.events.impl.guis.GuiCloseEvent
 import net.sbo.mod.utils.events.impl.guis.GuiOpenEvent
+import net.sbo.mod.utils.overlay.*
 import net.sbo.mod.utils.render.RenderUtils2D
-import net.sbo.mod.overlays.OverlayUtils.LootItemData
+import net.sbo.mod.utils.data.configs.diana.DianaItemsData
+import net.sbo.mod.utils.events.impl.game.ItemDropEvent
+import net.sbo.mod.utils.events.impl.game.PlayerInteractEvent
+import net.sbo.mod.utils.events.impl.game.StartAttackingEvent
+import net.sbo.mod.utils.game.ItemLookup
+import net.sbo.mod.utils.game.World
 import java.util.concurrent.TimeUnit
+import net.sbo.mod.diana.DianaRates
+import net.sbo.mod.diana.DianaState
+import net.sbo.mod.utils.TextUtil
+import net.sbo.mod.utils.game.ItemPrices
+import net.sbo.mod.utils.math.NumberUtil
+import net.sbo.mod.utils.time.TimeUtil
+import net.sbo.mod.utils.events.annotations.SboModule
 
-object DianaLoot {
+@SboModule
+object DianaLoot : DianaOverlay<DianaLoot.View>("Diana Loot", Trackers.TrackerLook.LOOT, { Trackers.lootTracker != Trackers.TrackerMode.OFF }) {
     private var isSellTypeHovered = false
-    val timerLine: OverlayTextLine = OverlayTextLine("")
-    val overlay = Overlay("Diana Loot", 10f, 10f, 1f, listOf("Chat screen", "Crafting"))
-        .setCondition { Diana.lootTracker != Diana.Tracker.OFF && (Helper.checkDiana() || Helper.hasSpade) }
+    private val timerLine: OverlayTextLine = OverlayTextLine("")
 
-    val changeView: OverlayTextLine = OverlayUtils.createClickableTextLine(
+    private val changeView: OverlayTextLine = OverlayUtils.createClickableTextLine(
         text = "${YELLOW}Change View",
         hoverText = "$YELLOW${UNDERLINE}Change View",
         defaultText = "${YELLOW}Change View",
         onClick = {
-            Diana.lootTracker = Diana.lootTracker.next()
+            Trackers.lootTracker = Trackers.lootTracker.nextOption()
             updateLines()
         },
         lineBreak = false
     )
 
-    val delimiter = OverlayTextLine(" | ", linebreak = false)
+    private val delimiter = OverlayTextLine(" | ", linebreak = false)
 
-    val changeSellType: OverlayTextLine = OverlayUtils.createClickableTextLine(
+    private val changeSellType: OverlayTextLine = OverlayUtils.createClickableTextLine(
         text = "",
         onClick = {
-            Diana.bazaarSettingDiana = Diana.bazaarSettingDiana.next()
+            Trackers.bazaarSettingDiana = Trackers.bazaarSettingDiana.nextOption()
             updateLines()
         },
         onMouseEnter = {
@@ -54,34 +71,67 @@ object DianaLoot {
         }
     )
 
-    val resetSession = OverlayUtils.createClickableTextLine(
+    private val changeSort: OverlayTextLine = OverlayTextLine("")
+        .onClick {
+            Trackers.lootSort = Trackers.lootSort.nextOption()
+            updateLines()
+        }
+        .onMouseEnter {
+            changeSort.text = "$YELLOW${UNDERLINE}Sort: ${Trackers.lootSort.label}"
+        }
+        .onMouseLeave {
+            changeSort.text = "${YELLOW}Sort: ${Trackers.lootSort.label}"
+        }
+
+    private val resetSession = OverlayUtils.createClickableTextLine(
         text = "${RED}Reset Session",
         hoverText = "$RED${UNDERLINE}Reset Session",
         defaultText = "${RED}Reset Session",
         onClick = {
-            SboTimerManager.timerSession.reset()
-            SBOConfigBundle.dianaTrackerSessionData.reset().save()
-            updateLines()
-            DianaMobs.updateLines()
+            resetSession()
         }
     )
 
-    private val LOOT_ITEMS = listOf<LootItemData>(
-        LootItemData("SHIMMERING_WOOL", "Shimmering Wool", RED, combined = true, dropMobId = "KING_MINOS", dropMobLsId = "KING_MINOS_LS"),
+    /** Resets the session tracker after the player confirmed it, from the Reset badge and /sboresetsession. */
+    fun askResetSession() {
+        ConfirmGui.confirmReset("Reset the session tracker?", "The loot, mobs and time of this session start from zero.") {
+            resetSession()
+            Chat.chat("§6[SBO] §aDiana session tracker has been reset.")
+        }
+    }
+
+    fun resetSession() {
+        SboTimerManager.timerSession.reset()
+        SboTimerManager.timerCoaSession.reset()
+        DataManager.dianaTrackerSessionData.reset()
+        DataManager.save(DataManager::dianaTrackerSessionData)
+        updateLines()
+        DianaMobs.updateLines()
+    }
+
+    /** The id of the CoA Coins line, the tracker field with the coins leveled into any CoA. */
+    private const val COA_ID = "COA_COINS"
+
+    private val LOOT_ITEMS = listOf(
+        LootItemData("MYTHOLOGICAL_DYE", "Mythological Dye", RED, short = "Dye"),
+        LootItemData("MYTH_THE_FISH", "Myth the Fish", RED),
+        LootItemData("SHIMMERING_WOOL", "Shimmering Wool", RED, combined = true, dropMobId = "KING_MINOS", dropMobLsId = "KING_MINOS_LS", short = "Wool"),
         LootItemData("MANTI_CORE", "Manti-core", RED, combined = true, dropMobId = "MANTICORE", dropMobLsId = "MANTICORE_LS"),
-        LootItemData("KING_MINOS_SHARD", "King Minos Shard", RED, isRarerDrop = true, dropMobId = "KING_MINOS"),
+        LootItemData("KING_MINOS_SHARD", "King Minos Shard", RED, isRarerDrop = true),
         LootItemData("FATEFUL_STINGER", "Fateful Stinger", LIGHT_PURPLE, combined = true, dropMobId = "MANTICORE", dropMobLsId = "MANTICORE_LS"),
-        LootItemData("CHIMERA", "Chimera", LIGHT_PURPLE, combined = true, dropMobId = "MINOS_INQUISITOR", dropMobLsId = "MINOS_INQUISITOR_LS"),
+        LootItemData("CHIMERA", "Chimera", LIGHT_PURPLE, combined = true, dropMobId = "MINOS_INQUISITOR", dropMobLsId = "MINOS_INQUISITOR_LS", short = "Chim"),
         LootItemData("BRAIN_FOOD", "Brain Food", DARK_PURPLE, combined = true, dropMobId = "SPHINX", dropMobLsId = "SPHINX_LS"),
-        LootItemData("MINOS_RELIC", "Minos Relic", DARK_PURPLE, isRarerDrop = true, dropMobId = "MINOS_CHAMPION"),
-        LootItemData("SPHINX_SHARD", "Sphinx Shard", DARK_PURPLE, isRarerDrop = true, dropMobId = "SPHINX"),
-        LootItemData("BRAIDED_GRIFFIN_FEATHER", "Braided Griffin Feather", DARK_PURPLE, isRarerDrop = true),
+        LootItemData("LOOTING_7", "Looting 7", LIGHT_PURPLE, combined = true, dropMobId = "SPHINX", dropMobLsId = "SPHINX_LS", short = "Loot 7"),
+        LootItemData("MINOS_RELIC", "Minos Relic", DARK_PURPLE, isRarerDrop = true, dropMobId = "MINOS_CHAMPION", short = "Relic"),
+        LootItemData("SPHINX_SHARD", "Sphinx Shard", DARK_PURPLE, isRarerDrop = true),
+        LootItemData("BRAIDED_GRIFFIN_FEATHER", "Braided Griffin Feather", DARK_PURPLE, isRarerDrop = true, short = "Braided"),
         LootItemData("DAEDALUS_STICK", "Daedalus Stick", GOLD, isRarerDrop = true, dropMobId = "MINOTAUR"),
         LootItemData("MINOTAUR_SHARD", "Minotaur Shard", GOLD, isRarerDrop = true),
         LootItemData("CROWN_OF_GREED", "Crown of Greed", GOLD, isRarerDrop = true),
-        LootItemData("WASHED_UP_SOUVENIR", "Washed-up Souvenir", GOLD, isRarerDrop = true),
-        LootItemData("GRIFFIN_FEATHER", "Griffin Feather", GOLD),
+        LootItemData(COA_ID, "CoA Coins", GOLD),
+        LootItemData("GRIFFIN_FEATHER", "Griffin Feather", GOLD, short = "Feather"),
         LootItemData("MYTHOS_FRAGMENT", "Mytho Fragment", GOLD),
+        LootItemData("WASHED_UP_SOUVENIR", "Washed-up Souvenir", GOLD, isRarerDrop = true),
         LootItemData("CRETAN_URN", "Cretan Urn", DARK_GREEN),
         LootItemData("DWARF_TURTLE_SHELMET", "Dwarf Turtle Shelmet", DARK_GREEN),
         LootItemData("CROCHET_TIGER_PLUSHIE", "Crochet Tiger Plushie", DARK_GREEN),
@@ -91,264 +141,693 @@ object DianaLoot {
         LootItemData("HILT_OF_REVELATIONS", "Hilt of Revelations", BLUE),
         LootItemData("ANCIENT_CLAW", "Ancient Claw", BLUE),
         LootItemData("ENCHANTED_ANCIENT_CLAW", "Enchanted Ancient Claw", BLUE),
-        LootItemData("ENCHANTED_GOLD", "Enchanted Gold", BLUE)
+        LootItemData("ENCHANTED_GOLD", "Enchanted Gold", BLUE),
+        LootItemData("FAKE_SHURIKEN", "Shuriken", RED, negativeValue = true),
     )
 
     fun init() {
-        overlay.init()
-        updateLines()
+        initOverlays()
         updateTimerText()
-        Register.onTick(1) { updateTimerText() }
-    }
+        updateLines()
+        shurikenTracker()
 
-    private const val CRAFTING_GUI_TITLE = "Crafting"
+        Register.onTick { updateTimerText() }
+        Register.onTick(20) {
+            updateLines()
+        }
+    }
 
     @SboEvent
     fun onGuiClose(event: GuiCloseEvent) {
-        if (event.screen.title.string == CRAFTING_GUI_TITLE) {
-            overlay.removeLines(listOf(changeView, delimiter, changeSellType, resetSession))
+        if (CRAFTING_PLAYER_INVENTORY_FILTER(event.screen)) {
+            overlay.removeLines(listOf(changeView, delimiter, changeSellType, changeSort, resetSession))
+            updateLines()
         }
     }
 
     @SboEvent
     fun onGuiOpen(event: GuiOpenEvent) {
-        if (event.screen.title.string == CRAFTING_GUI_TITLE) {
-            updateLines(isCraftingOpen = true)
+        if (CRAFTING_PLAYER_INVENTORY_FILTER(event.screen)) {
+            updateLines()
         }
     }
 
-    private fun isCraftingScreenOpen(): Boolean = mc.currentScreen?.title?.string == CRAFTING_GUI_TITLE
+    // A shuriken counts once it leaves the inventory shortly after a click with one in hand; drops and
+    // moving stacks in a screen only resync the count
+    private val SHURIKEN_USE_WINDOW_NANOS = TimeUnit.MILLISECONDS.toNanos(1500)
+    private var shurikenClickAtNanos: Long? = null
+    private var shurikenDropAtNanos: Long? = null
+    // -1 while no click is being watched
+    private var shurikenCount = -1
 
-    fun hideLine(name: String) {
-        if (!isCraftingScreenOpen()) return
-        val hideList = SBOConfigBundle.sboData.hideTrackerLines
-        if (hideList.contains(name)) hideList.remove(name) else hideList.add(name)
-        updateLines()
+    private fun shurikenTracker() {
+        Register.onTick {
+            if (shurikenCount < 0) return@onTick
+            val now = System.nanoTime()
+            if (shurikenClickAtNanos.let { it == null || now - it > SHURIKEN_USE_WINDOW_NANOS } || !isDiana()) {
+                shurikenCount = -1
+                return@onTick
+            }
+            val count = countShurikens()
+            val used = shurikenCount - count
+            val droppedRecently = shurikenDropAtNanos?.let { now - it <= SHURIKEN_USE_WINDOW_NANOS } == true
+            val moved = mc.gui.screen() != null || droppedRecently
+            if (used > 0 && !moved) Tracker.trackItem("FAKE_SHURIKEN", used, enforceCooldown = false)
+            shurikenCount = count
+        }
     }
 
-    fun createLootLine(data: LootItemData, tracker: DianaTracker): OverlayTextLine {
+    @SboEvent
+    fun shurikenUse(event: PlayerInteractEvent) {
+        // useItemOn falls through to useItem when the block does nothing, so only watch useItem
+        if (event.action != "useItem") return
+        if (isDiana() && event.player.mainHandItem.isShuriken()) onShurikenClick()
+    }
+
+    @SboEvent
+    fun shurikenAttack(event: StartAttackingEvent) {
+        if (isDiana() && event.getMainHandItem().isShuriken()) onShurikenClick()
+    }
+
+    @SboEvent
+    fun shurikenDrop(event: ItemDropEvent) {
+        shurikenDropAtNanos = System.nanoTime()
+    }
+
+    private fun onShurikenClick() {
+        // Counted before the server takes the shuriken away
+        if (shurikenCount < 0) shurikenCount = countShurikens()
+        shurikenClickAtNanos = System.nanoTime()
+    }
+
+    private fun countShurikens(): Int {
+        val player = mc.player ?: return 0
+        return player.inventory.nonEquipmentItems.sumOf { if (it.isShuriken()) it.count else 0 }
+    }
+
+    private fun isDiana() = World.isInHub() && DianaState.hasSpade && DataManager.dianaTrackerMayorData.items.TOTAL_BURROWS > 0
+
+    private fun ItemStack.isShuriken(): Boolean = !isEmpty && ItemLookup(this).sbId == "FAKE_SHURIKEN"
+
+    /** Red minus in front of the price of used up items like shurikens. */
+    private fun lossPrefix(data: LootItemData, amount: Int) = if (data.negativeValue && amount > 0) "$RED-" else ""
+
+    private fun createLootLine(data: LootItemData, tracker: DianaTracker): OverlayTextLine {
         val itemName = data.id
         val amount = tracker.getAmountOf(itemName)
-        val formattedName = "${data.color}${data.name}: ${AQUA}${Helper.formatNumber(amount, true)}"
-        val price = Helper.getItemPriceFormatted(itemName.replace("_LS", ""), amount)
+        val color = if (Trackers.npcOnlyPrices && data.id == "WASHED_UP_SOUVENIR") DARK_GREEN else data.color
+        val formattedName = "$color${data.name}: $AQUA${NumberUtil.formatNumber(amount, withCommas = true)}"
+        val price = lossPrefix(data, amount) + ItemPrices.getItemPriceFormatted(itemName.replace("_LS", ""), amount)
         val percent = data.dropMobId?.let { dropId ->
-            calcPercentOne(tracker.items, tracker.mobs, itemName, dropId)
+            calcPercentOneReflectively(tracker.items, tracker.mobs, itemName, dropId)
         }
-        val percentText = percent?.let { " $GRAY($AQUA${it}%$GRAY)" } ?: ""
-        val formattedText = "$GOLD$price $GRAY| $formattedName$percentText"
-        val line = OverlayTextLine(formattedText).onClick { hideLine(itemName) }
+        val percentText = percent?.let { " $GRAY($AQUA$it%$GRAY)" }.orEmpty()
+        val hidePrice = Trackers.npcOnlyPrices && ItemPrices.getItemPrice(itemName.replace("_LS", ""), amount) == 0L
+        val formattedText = "${if (hidePrice) "$DARK_GRAY  -  " else "$GOLD$price"} $GRAY| $formattedName$percentText"
+        val line = OverlayTextLine(formattedText).onClick { toggleHidden(itemName) }
             .setCondition {
-                val meetsZeroValueCondition = amount > 0 || !Diana.hideUnobtainedItems
-                val meetsManualHideCondition = !(mc.currentScreen?.title?.string != CRAFTING_GUI_TITLE && SBOConfigBundle.sboData.hideTrackerLines.contains(itemName))
+                val meetsZeroValueCondition = amount > 0 || !Trackers.hideUnobtainedItems
+                val meetsManualHideCondition = !(!isCraftingScreenOpen() && itemName in DataManager.sboData.hideTrackerLines)
                 meetsZeroValueCondition && meetsManualHideCondition
             }
-        if (SBOConfigBundle.sboData.hideTrackerLines.contains(itemName)) {
+        if (itemName in DataManager.sboData.hideTrackerLines) {
             line.text = "$GRAY$STRIKETHROUGH${formattedText.removeFormatting()}"
         }
         return line
     }
 
-    fun createCombinedLootLine(data: LootItemData, tracker: DianaTracker): OverlayTextLine {
+    /** The CoA Coins line of the old look. The amount is the coins leveled into any CoA, the price is the CoA profit. The hover shows [coaDetails]. */
+    private fun createCoaLine(tracker: DianaTracker): OverlayTextLine {
+        val coins = tracker.items.COA_COINS
+        val excluded = if (Trackers.excludeCoaFromProfit) " $GRAY[${RED}EXCLUDED$GRAY]" else ""
+        val text = "$GOLD${NumberUtil.formatNumber(CrownOfAvarice.getProfit(tracker))} $GRAY| ${GOLD}CoA Coins: $AQUA${NumberUtil.formatNumber(coins)}$excluded"
+        val line = OverlayTextLine(text).onClick { toggleHidden(COA_ID) }
+            .setCondition {
+                (coins > 0 || !Trackers.hideUnobtainedItems) &&
+                    (isCraftingScreenOpen() || COA_ID !in DataManager.sboData.hideTrackerLines)
+            }
+            .onHover { drawContext, textRenderer ->
+                val scaleFactor = mc.window.guiScale
+                val mouseX = mc.mouseHandler.xpos() / scaleFactor
+                val mouseY = mc.mouseHandler.ypos() / scaleFactor
+                RenderUtils2D.drawHoveringString(drawContext, coaDetails(tracker), mouseX, mouseY, textRenderer)
+            }
+        if (COA_ID in DataManager.sboData.hideTrackerLines) {
+            line.text = "$GRAY$STRIKETHROUGH${text.removeFormatting()}"
+        }
+        return line
+    }
+
+    private fun createCombinedLootLine(data: LootItemData, tracker: DianaTracker): OverlayTextLine {
         val itemNameBase = data.id
         val itemNameLs = "${data.id}_LS"
         val amountBase = tracker.getAmountOf(itemNameBase)
         val amountLs = tracker.getAmountOf(itemNameLs)
         val totalAmount = amountBase + amountLs
-        val priceLs = Helper.getItemPriceFormatted(itemNameLs.replace("_LS", ""), amountLs)
-        val priceCombined = Helper.getItemPriceFormatted(itemNameBase, totalAmount)
-        val percentLs = data.dropMobLsId?.let { dropLsId ->
-            calcPercentOne(tracker.items, tracker.mobs, itemNameLs, dropLsId)
+        val hidePrices = Trackers.npcOnlyPrices && ItemPrices.getItemPrice(itemNameBase, totalAmount) == 0L
+        val priceLs = if (hidePrices) "$DARK_GRAY  -  " else "$GOLD${ItemPrices.getItemPriceFormatted(itemNameLs.replace("_LS", ""), amountLs)}"
+        val priceCombined = if (hidePrices) "$DARK_GRAY  -  " else "$GOLD${ItemPrices.getItemPriceFormatted(itemNameBase, totalAmount)}"
+        val percent = data.dropMobId?.let { dropId ->
+            calcPercentOneReflectively(tracker.items, tracker.mobs, itemNameBase, dropId)
         }
-        val percentLsText = percentLs?.let { " $GRAY($AQUA${it}%$GRAY)" } ?: ""
-        val baseText = "$GOLD$priceCombined $GRAY| ${data.color}${data.name}: $AQUA${Helper.formatNumber(amountBase, true)}"
-        val lsText = "$GOLD$priceLs $GRAY| ${data.color}${data.name} $GRAY[${AQUA}LS$GRAY]: $AQUA${Helper.formatNumber(amountLs, true)}$percentLsText"
-        val combinedText = "$baseText $GRAY[${AQUA}LS$GRAY:$AQUA${Helper.formatNumber(amountLs, true)}$GRAY]"
+        val percentText = percent?.let { " $GRAY($AQUA$it%$GRAY)" }.orEmpty()
+        val percentLs = data.dropMobLsId?.let { dropLsId ->
+            calcPercentOneReflectively(tracker.items, tracker.mobs, itemNameLs, dropLsId)
+        }
+        val percentLsText = percentLs?.let { " $GRAY($AQUA$it%$GRAY)" }.orEmpty()
+        val color = if (Trackers.npcOnlyPrices && data.id == "WASHED_UP_SOUVENIR") DARK_GREEN else data.color
+        val baseText = "$priceCombined $GRAY| $color${data.name}: $AQUA${NumberUtil.formatNumber(amountBase,
+            withCommas = true
+        )}$percentText"
+        val lsText = "$priceLs $GRAY| $color${data.name} $GRAY[${AQUA}LS$GRAY]: $AQUA${NumberUtil.formatNumber(amountLs,
+            withCommas = true
+        )}$percentLsText"
+        val combinedText = "$baseText $GRAY[${AQUA}LS$GRAY:$AQUA${NumberUtil.formatNumber(amountLs, withCommas = true)}$GRAY]"
 
-        val line = OverlayTextLine(combinedText).onClick { hideLine(itemNameBase) }
+        val line = OverlayTextLine(combinedText).onClick { toggleHidden(itemNameBase) }
             .setCondition {
-                val meetsZeroValueCondition = totalAmount > 0 || !Diana.hideUnobtainedItems
-                val meetsManualHideCondition = !(mc.currentScreen?.title?.string != CRAFTING_GUI_TITLE && SBOConfigBundle.sboData.hideTrackerLines.contains(itemNameBase))
-                meetsZeroValueCondition && meetsManualHideCondition
+                (totalAmount > 0 || !Trackers.hideUnobtainedItems) &&
+                    (isCraftingScreenOpen() || itemNameBase !in DataManager.sboData.hideTrackerLines)
             }
             .onHover { drawContext, textRenderer ->
-                val scaleFactor = mc.window.scaleFactor
-                val mouseX = mc.mouse.x / scaleFactor
-                val mouseY = mc.mouse.y / scaleFactor
+                val scaleFactor = mc.window.guiScale
+                val mouseX = mc.mouseHandler.xpos() / scaleFactor
+                val mouseY = mc.mouseHandler.ypos() / scaleFactor
 
                 RenderUtils2D.drawHoveringString(
                     drawContext,
-                    "$YELLOW${Helper.toTitleCase(itemNameBase.replace("_", " ").lowercase())} LS Details:\n" +
+                    "$YELLOW${TextUtil.toTitleCase(itemNameBase.replace("_", " ").lowercase())} LS Details:\n" +
                             lsText,
-                    mouseX, mouseY, textRenderer, overlay.scale
+                    mouseX, mouseY, textRenderer
                 )
             }
-        if (SBOConfigBundle.sboData.hideTrackerLines.contains(itemNameBase)) {
+        if (itemNameBase in DataManager.sboData.hideTrackerLines) {
             line.text = "$GRAY$STRIKETHROUGH${combinedText.removeFormatting()}"
         }
         return line
     }
 
-    fun updateLines(isCraftingOpen: Boolean = false) {
-        val lines = mutableListOf<OverlayTextLine>()
-        val type = Diana.lootTracker
-        val tracker = getDianaTracker(type) ?: run {
-            overlay.setLines(emptyList())
-            return
-        }
-
-        updateControlLines(lines, isCraftingOpen)
-        lines.add(OverlayTextLine("$YELLOW${BOLD}Diana Loot $GRAY($YELLOW${Helper.toTitleCase(type.toString())}$GRAY)"))
-        lines.addAll(generateLootLines(tracker))
-        lines.addAll(generateStatisticsLines(tracker, type, isCraftingOpen))
-        overlay.setLines(lines)
+    /** One loot line: the item, its lootshare line ([ls]) or both in one ([combined]). */
+    private data class LootLine(val data: LootItemData, val ls: Boolean = false, val combined: Boolean = false) {
+        val id get() = if (ls) "${data.id}_LS" else data.id
     }
 
-    private fun getDianaTracker(type: Diana.Tracker): DianaTracker? {
+    /** The loot lines in the order picked in "Loot Sort", ties keep the default order. */
+    private fun lootLines(tracker: DianaTracker, compact: Boolean = false): List<LootLine> {
+        val combine = Trackers.combineLootLines
+        val lines = buildList {
+            for (data in LOOT_ITEMS) {
+                if (compact && !showInCompactLoot(data, tracker)) continue
+                add(LootLine(data, combined = data.combined && combine))
+                if (!compact && data.combined && !combine) add(LootLine(data, ls = true))
+            }
+        }
+        return when (Trackers.lootSort) {
+            Trackers.LootSort.DEFAULT -> lines
+            Trackers.LootSort.PRICE_DESC -> sortLootLines(lines, descending = true) { worth(it, tracker) }
+            Trackers.LootSort.PRICE_ASC -> sortLootLines(lines) { worth(it, tracker) }
+            Trackers.LootSort.AMOUNT_DESC -> sortLootLines(lines, descending = true) { amount(it, tracker) }
+            Trackers.LootSort.AMOUNT_ASC -> sortLootLines(lines) { amount(it, tracker) }
+            // The lootshare line stays below its item
+            Trackers.LootSort.CUSTOM -> {
+                val order = customOrder(ORDER, ITEM_IDS)
+                sortLootLines(lines) { order.indexOf(it.data.id) }
+            }
+        }
+    }
+
+    private fun <K : Comparable<K>> sortLootLines(
+        lines: List<LootLine>,
+        descending: Boolean = false,
+        key: (LootLine) -> K
+    ): List<LootLine> {
+        if (lines.size < 2) return lines
+        val keyedLines = lines.mapTo(ArrayList(lines.size)) { it to key(it) }
+        val comparator = compareBy<Pair<LootLine, K>> { it.second }
+        keyedLines.sortWith(if (descending) comparator.reversed() else comparator)
+        return keyedLines.map { it.first }
+    }
+
+    private fun showInCompactLoot(data: LootItemData, tracker: DianaTracker): Boolean {
+        if (data.short == null || data.id in DataManager.sboData.hideTrackerLines) return false
+        if (!Trackers.hideUnobtainedItems) return true
+        val amount = tracker.getAmountOf(data.id)
+        val lsAmount = if (data.combined) tracker.getAmountOf("${data.id}_LS") else 0
+        return amount + lsAmount > 0
+    }
+
+    private fun amount(line: LootLine, tracker: DianaTracker): Int {
+        if (line.id == COA_ID) return tracker.items.COA_COINS.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        return tracker.getAmountOf(line.id) + if (line.combined) tracker.getAmountOf("${line.data.id}_LS") else 0
+    }
+
+    // Used up items count as a loss, like in the profit
+    private fun worth(line: LootLine, tracker: DianaTracker): Long {
+        if (line.id == COA_ID) return CrownOfAvarice.getProfit(tracker).toLong()
+        return ItemPrices.getItemPrice(line.data.id, amount(line, tracker)).let { if (line.data.negativeValue) -it else it }
+    }
+
+    // The custom order is by item, its lootshare line moves with it
+    private const val ORDER = "loot"
+    private val ITEM_IDS = LOOT_ITEMS.map { it.id }
+
+    /** The stat lines that only have a hover and can't be hidden. */
+    private val TOOLTIP_ROWS = setOf("burrows", "coins", "profit")
+
+    private fun itemOf(row: Row): String? = row.id?.removeSuffix("_LS")
+
+    data class View(
+        val mode: String,
+        val sellType: String,
+        val sort: String,
+        val session: Boolean,
+        val rows: List<Row>,
+        val stats: List<Row>,
+        val inventory: Boolean,
+        // Arrows on the lines, with the Custom sort in the inventory
+        val reorder: Boolean
+    )
+
+    override fun view(): View {
+        val type = Trackers.lootTracker
+        val inventory = isCraftingScreenOpen()
+        val sellType = TextUtil.toTitleCase(Trackers.bazaarSettingDiana.name)
+        val sort = Trackers.lootSort.label
+        val reorder = inventory && Trackers.lootSort == Trackers.LootSort.CUSTOM
+        val tracker = getDianaTracker(type) ?: return View("", sellType, sort, false, emptyList(), emptyList(), inventory, reorder)
+        val rows = lootLines(tracker).mapNotNull { lootRow(it.data, tracker, inventory, it.ls, it.combined) }
+        return View(TextUtil.toTitleCase("$type"), sellType, sort, type == Trackers.TrackerMode.SESSION, rows, statRows(tracker, type), inventory, reorder)
+    }
+
+    // One loot line of the new look, null while it is hidden; [ls] for the lootshare line, [combined] for both in one
+    private fun lootRow(data: LootItemData, tracker: DianaTracker, inventory: Boolean, ls: Boolean = false, combined: Boolean = false): Row? {
+        if (data.id == COA_ID) return coaRow(tracker, inventory)
+        val id = if (ls) "${data.id}_LS" else data.id
+        val amount = tracker.getAmountOf(id)
+        val lsAmount = if (combined) tracker.getAmountOf("${data.id}_LS") else 0
+        if (amount + lsAmount <= 0 && Trackers.hideUnobtainedItems) return null
+        // Hidden lines only show (crossed out) in the inventory, to unhide them
+        val hidden = id in DataManager.sboData.hideTrackerLines
+        if (hidden && !inventory) return null
+        val dropMob = if (ls) data.dropMobLsId else data.dropMobId
+        val percent = dropMob?.let { "${calcPercentOneReflectively(tracker.items, tracker.mobs, id, it)}%" }
+        val lsText = if (combined) "LS ${NumberUtil.formatNumber(lsAmount, withCommas = true)}" else null
+        val hidePrice = Trackers.npcOnlyPrices && ItemPrices.getItemPrice(data.id, amount + lsAmount) == 0L
+        return Row(
+            id = id,
+            name = if (ls) "${data.name} LS" else data.name,
+            color = if (Trackers.npcOnlyPrices && data.id == "WASHED_UP_SOUVENIR") DARK_GREEN else data.color,
+            value = NumberUtil.formatNumber(amount, withCommas = true),
+            extra = listOfNotNull(percent, lsText).joinToString("  ").ifEmpty { null },
+            price = if (hidePrice) "-" else lossPrefix(data, amount + lsAmount) + ItemPrices.getItemPriceFormatted(data.id, amount + lsAmount),
+            hidden = hidden
+        )
+    }
+
+    /** The CoA Coins line. The amount is the coins leveled into any CoA, the price is the CoA profit. Null while it is hidden. */
+    private fun coaRow(tracker: DianaTracker, inventory: Boolean): Row? {
+        val coins = tracker.items.COA_COINS
+        if (coins <= 0 && Trackers.hideUnobtainedItems) return null
+        val hidden = COA_ID in DataManager.sboData.hideTrackerLines
+        if (hidden && !inventory) return null
+        return Row(
+            id = COA_ID,
+            name = "CoA Coins",
+            color = GOLD,
+            value = NumberUtil.formatNumber(coins),
+            extra = if (Trackers.excludeCoaFromProfit) "Excluded" else null,
+            price = NumberUtil.formatNumber(CrownOfAvarice.getProfit(tracker)),
+            hidden = hidden
+        )
+    }
+
+    private fun statRows(tracker: DianaTracker, type: Trackers.TrackerMode): List<Row> {
+        val timer = timer(type)
+        val totalProfit = shownProfit(tracker)
+        val burrowsPerHr = DianaRates.getBurrowsPerHr(tracker, timer)
+        val profitPerHr = profitPerHour(tracker, totalProfit)
+        val rows = mutableListOf(
+            Row("burrows", "Burrows", null, NumberUtil.formatNumber(tracker.items.TOTAL_BURROWS, withCommas = true), if (burrowsPerHr.isNaN()) null else "$burrowsPerHr/h"),
+            Row("coins", "Raw Coins", null, NumberUtil.formatNumber(tracker.items.COINS), null, valueClass = "coins"),
+            Row("profit", "Profit", null, NumberUtil.formatNumber(totalProfit), if (profitPerHr > 0.0) "${NumberUtil.formatNumber(profitPerHr)}/h" else null, valueClass = "profit"),
+            Row(null, "Playtime", null, formatPlaytime(tracker.items.TIME), if (timer.isRunning()) null else "Paused")
+        )
+        if (type == Trackers.TrackerMode.TOTAL) rows += Row(null, "Events", null, DataManager.pastDianaEventsData.events.size.toString())
+        return rows
+    }
+
+    override fun NodeBuilder.content(view: View) {
+        tracker("loot") {
+            head("Diana Loot") {
+                if (view.inventory) {
+                    badge(view.sellType, "sell", clickable = true)
+                    badge(view.sort, "sort", clickable = true)
+                    if (view.session) badge("Reset", "reset", clickable = true, extraClass = "danger")
+                }
+                badge(view.mode, "mode", view.inventory)
+            }
+            rows(view.rows, view.reorder, ::itemOf)
+            separator()
+            view.stats.forEach { row(it) }
+            if (view.reorder) hint("Click an item to hide it, the arrows to move it")
+            else if (view.inventory) hint("Click an item to hide it, the badges to change them")
+        }
+    }
+
+    override fun compactLines(): List<CompactLine>? {
+        if (!Trackers.isCompact(Trackers.CompactTracker.LOOT)) return null
+        val type = Trackers.lootTracker
+        val tracker = getDianaTracker(type) ?: return emptyList()
+        // Only the main loot, the lootshare drops added after a +
+        val entries = lootLines(tracker, compact = true).map { line ->
+            val data = line.data
+            val amount = tracker.getAmountOf(data.id)
+            val lsAmount = if (data.combined) tracker.getAmountOf("${data.id}_LS") else 0
+            val ls = if (lsAmount > 0) "+${NumberUtil.formatNumber(lsAmount, withCommas = true)}" else ""
+            Entry(data.short, data.color, NumberUtil.formatNumber(amount, withCommas = true) + ls)
+        }
+        val timer = timer(type)
+        val totalProfit = shownProfit(tracker)
+        val profitPerHr = profitPerHour(tracker, totalProfit)
+        val burrowsPerHr = DianaRates.getBurrowsPerHr(tracker, timer)
+        val head = CompactLine("Loot", listOfNotNull(
+            Entry(null, null, TextUtil.toTitleCase("$type")),
+            Entry(null, null, formatPlaytime(tracker.items.TIME)),
+            if (timer.isRunning()) null else Entry(null, null, "Paused")
+        ))
+        val profit = CompactLine(null, listOfNotNull(
+            Entry("Profit", GOLD, NumberUtil.formatNumber(totalProfit)),
+            if (profitPerHr > 0.0) Entry(null, null, "${NumberUtil.formatNumber(profitPerHr)}/h") else null
+        ))
+        val burrows = CompactLine(null, listOfNotNull(
+            Entry("Burrows", null, NumberUtil.formatNumber(tracker.items.TOTAL_BURROWS, withCommas = true)),
+            if (burrowsPerHr.isNaN()) null else Entry(null, null, "$burrowsPerHr/h")
+        ))
+        return listOf(head) + packed(entries) + profit + burrows
+    }
+
+    override fun elementClicked(id: String) {
+        if (moveClicked(id, ORDER, ITEM_IDS) { view().rows.asSequence().mapNotNull(::itemOf).distinct().toList() }) return
+        when (id) {
+            "mode" -> {
+                Trackers.lootTracker = Trackers.lootTracker.nextOption()
+                updateLines()
+            }
+            "sell" -> {
+                Trackers.bazaarSettingDiana = Trackers.bazaarSettingDiana.nextOption()
+                updateLines()
+            }
+            "sort" -> {
+                Trackers.lootSort = Trackers.lootSort.nextOption()
+                updateLines()
+            }
+            "reset" -> askResetSession()
+            // Burrows, coins and profit only have a tooltip
+            else -> rowId(id)?.takeIf { it !in TOOLTIP_ROWS }?.let(::toggleHidden)
+        }
+    }
+
+    override fun tooltip(id: String): String? {
+        val tracker = getDianaTracker(Trackers.lootTracker) ?: return null
+        return when (val row = rowId(id)) {
+            "burrows" -> verifiedBph()
+            "coins" -> coinBreakdown(tracker)
+            "profit" -> {
+                val totalProfit = shownProfit(tracker)
+                profitBreakdown(NumberUtil.formatNumber(profitPerHour(tracker, totalProfit)), profitPerBurrow(tracker, totalProfit), tracker)
+            }
+            null -> null
+            // The lootshare count of a combined line
+            COA_ID -> coaDetails(tracker)
+            else -> LOOT_ITEMS.find { it.id == row && it.combined && Trackers.combineLootLines }?.let { lsDetails(it, tracker) }
+        }
+    }
+
+    private fun timer(type: Trackers.TrackerMode) = when (type) {
+        Trackers.TrackerMode.TOTAL -> SboTimerManager.timerTotal
+        Trackers.TrackerMode.SESSION -> SboTimerManager.timerSession
+        else -> SboTimerManager.timerMayor
+    }
+
+    /** Profit per hour of Diana playtime. [totalProfit] already holds the CoA profit, see [shownProfit]. */
+    internal fun profitPerHour(tracker: DianaTracker, totalProfit: Long): Double {
+        val playTimeHrs = tracker.items.TIME.toDouble() / TimeUnit.HOURS.toMillis(1)
+        return if (playTimeHrs > 0) totalProfit / playTimeHrs else 0.0
+    }
+
+    /** The profit the overlay shows. It is the item profit plus the CoA profit of the same tracker, without it with [Trackers.excludeCoaFromProfit]. */
+    internal fun shownProfit(tracker: DianaTracker): Long = totalProfit(tracker) + coaProfit(tracker)
+
+    /** The CoA profit of [tracker] as the profit counts it. It is 0 with [Trackers.excludeCoaFromProfit]. */
+    fun coaProfit(tracker: DianaTracker): Long =
+        if (Trackers.excludeCoaFromProfit) 0L else CrownOfAvarice.getProfit(tracker).toLong()
+
+    private fun profitPerBurrow(tracker: DianaTracker, totalProfit: Long): Any {
+        val totalBurrows = tracker.items.TOTAL_BURROWS
+        return if (totalBurrows > 0) NumberUtil.formatNumber(totalProfit / totalBurrows) else 0.0
+    }
+
+    /**
+     * The hover of the Burrows line in the Event tracker: what other players see in the party finder, counted by the SBO
+     * server from the reports of this event. Null in the other trackers and before the server sent a value.
+     */
+    private fun verifiedBph(): String? {
+        if (Trackers.lootTracker != Trackers.TrackerMode.EVENT) return null
+        val text = StatReporter.partyFinderText ?: return null
+        return "$YELLOW${BOLD}Burrows/h\n${GOLD}Verified: $AQUA$text"
+    }
+
+    private fun coinBreakdown(tracker: DianaTracker): String =
+        """
+        $YELLOW${BOLD}Coin Break Down:
+        ${GOLD}Treasure: $AQUA${NumberUtil.formatNumber(tracker.items.COINS - tracker.items.FISH_COINS - tracker.items.SCAVENGER_COINS)}
+        ${GOLD}Four-Eyed Fish: $AQUA${NumberUtil.formatNumber(tracker.items.FISH_COINS)}
+        ${GOLD}Scavenger: $AQUA${NumberUtil.formatNumber(tracker.items.SCAVENGER_COINS)}
+        """.trimIndent()
+
+    /** The profit tooltip. The CoA lines show the CoA profit and its profit per hour of CoA playtime. */
+    private fun profitBreakdown(profitPerHr: Any, profitPerBurrow: Any, tracker: DianaTracker): String {
+        val excluded = if (Trackers.excludeCoaFromProfit) " $GRAY(excluded)" else ""
+        return """
+            $GOLD$profitPerHr coins/hr
+            $GOLD$profitPerBurrow coins/burrow
+            $GOLD${NumberUtil.formatNumber(CrownOfAvarice.getProfit(tracker))} from CoA$excluded
+            $GOLD${NumberUtil.formatNumber(CrownOfAvarice.getProfitPerHour(tracker))} coins/hr from CoA
+        """.trimIndent()
+    }
+
+    /** The hover of the CoA Coins line: the coins leveled into any CoA while doing Diana and their profit. */
+    private fun coaDetails(tracker: DianaTracker): String {
+        val excluded = if (Trackers.excludeCoaFromProfit) " $GRAY(excluded)" else ""
+        return """
+            $YELLOW${BOLD}CoA Coins
+            ${GOLD}Coins leveled into your CoAs: $AQUA${NumberUtil.formatNumber(tracker.items.COA_COINS)}
+            ${GOLD}Profit: $AQUA${NumberUtil.formatNumber(CrownOfAvarice.getProfit(tracker))}$excluded
+            ${GOLD}Profit/h: $AQUA${NumberUtil.formatNumber(CrownOfAvarice.getProfitPerHour(tracker))}
+        """.trimIndent()
+    }
+
+    private fun lsDetails(data: LootItemData, tracker: DianaTracker): String {
+        val itemNameLs = "${data.id}_LS"
+        val amountLs = tracker.getAmountOf(itemNameLs)
+        val hidePrices = Trackers.npcOnlyPrices && ItemPrices.getItemPrice(data.id, tracker.getAmountOf(data.id) + amountLs) == 0L
+        val priceLs = if (hidePrices) "$DARK_GRAY  -  " else "$GOLD${ItemPrices.getItemPriceFormatted(data.id, amountLs)}"
+        val percentLs = data.dropMobLsId?.let { " $GRAY($AQUA${calcPercentOneReflectively(tracker.items, tracker.mobs, itemNameLs, it)}%$GRAY)" }.orEmpty()
+        val color = if (Trackers.npcOnlyPrices && data.id == "WASHED_UP_SOUVENIR") DARK_GREEN else data.color
+        return "$YELLOW${TextUtil.toTitleCase(data.id.replace("_", " ").lowercase())} LS Details:\n" +
+            "$priceLs $GRAY| $color${data.name} $GRAY[${AQUA}LS$GRAY]: $AQUA${NumberUtil.formatNumber(amountLs, withCommas = true)}$percentLs"
+    }
+
+    override fun generateLines(): List<OverlayTextLine> {
+        val type = Trackers.lootTracker
+        val tracker = getDianaTracker(type) ?: run {
+            return@generateLines emptyList()
+        }
+
+        val isCraftingOpen = CRAFTING_PLAYER_INVENTORY_FILTER(mc.gui.screen())
+        val lines = mutableListOf<OverlayTextLine>()
+
+        updateControlLines(lines, isCraftingOpen)
+        lines.add(OverlayTextLine("$YELLOW${BOLD}Diana Loot $GRAY($YELLOW${TextUtil.toTitleCase("$type")}$GRAY)"))
+        lines.addAll(generateLootLines(tracker))
+        lines.addAll(generateStatisticsLines(tracker, type))
+
+        return lines
+    }
+
+    private fun getDianaTracker(type: Trackers.TrackerMode): DianaTracker? {
         return when (type) {
-            Diana.Tracker.TOTAL -> SBOConfigBundle.dianaTrackerTotalData
-            Diana.Tracker.EVENT -> SBOConfigBundle.dianaTrackerMayorData
-            Diana.Tracker.SESSION -> SBOConfigBundle.dianaTrackerSessionData
-            Diana.Tracker.OFF -> null
+            Trackers.TrackerMode.TOTAL -> DataManager.dianaTrackerTotalData
+            Trackers.TrackerMode.EVENT -> DataManager.dianaTrackerMayorData
+            Trackers.TrackerMode.SESSION -> DataManager.dianaTrackerSessionData
+            Trackers.TrackerMode.OFF -> null
         }
     }
 
     private fun updateControlLines(lines: MutableList<OverlayTextLine>, isCraftingOpen: Boolean) {
         val screenOpen = isCraftingOpen || isCraftingScreenOpen()
         val sellTypeText = if (isSellTypeHovered) {
-            "$YELLOW${UNDERLINE}${Helper.toTitleCase(Diana.bazaarSettingDiana.toString())}"
+            "$YELLOW$UNDERLINE${TextUtil.toTitleCase(Trackers.bazaarSettingDiana.name)}"
         } else {
-            "${YELLOW}${Helper.toTitleCase(Diana.bazaarSettingDiana.toString())}"
+            "$YELLOW${TextUtil.toTitleCase(Trackers.bazaarSettingDiana.name)}"
         }
         changeSellType.text = sellTypeText
+        changeSort.text = "${YELLOW}Sort: ${Trackers.lootSort.label}"
 
         if (screenOpen) {
-            lines.addAll(listOf(changeView, delimiter, changeSellType))
+            lines.addAll(listOf(changeView, delimiter, changeSellType, changeSort))
+            if (Trackers.lootTracker == Trackers.TrackerMode.SESSION) lines.add(resetSession)
         }
     }
 
     private fun generateLootLines(tracker: DianaTracker): List<OverlayTextLine> {
-        val lines = mutableListOf<OverlayTextLine>()
-        for (data in LOOT_ITEMS) {
-            if (Diana.combineLootLines && data.combined) {
-                lines.add(createCombinedLootLine(data, tracker))
-            } else if (data.combined) {
-                lines.add(createLootLine(data, tracker))
-                val lsData = data.copy(
-                    id = "${data.id}_LS",
-                    name = "${data.name} $GRAY[${AQUA}LS$GRAY]",
+        return lootLines(tracker).map { line ->
+            when {
+                line.id == COA_ID -> createCoaLine(tracker)
+                line.combined -> createCombinedLootLine(line.data, tracker)
+                line.ls -> createLootLine(line.data.copy(
+                    id = line.id,
+                    name = "${line.data.name} $GRAY[${AQUA}LS$GRAY]",
                     combined = false,
                     isRarerDrop = true
-                )
-                lines.add(createLootLine(lsData, tracker))
-            } else {
-                lines.add(createLootLine(data, tracker))
+                ), tracker)
+                else -> createLootLine(line.data, tracker)
             }
         }
-        return lines
     }
 
-    private fun generateStatisticsLines(tracker: DianaTracker, type: Diana.Tracker, isCraftingOpen: Boolean): List<OverlayTextLine> {
+    private fun generateStatisticsLines(tracker: DianaTracker, type: Trackers.TrackerMode): List<OverlayTextLine> {
         val timer = when (type) {
-            Diana.Tracker.TOTAL -> SboTimerManager.timerTotal
-            Diana.Tracker.EVENT -> SboTimerManager.timerMayor
-            Diana.Tracker.SESSION -> SboTimerManager.timerSession
+            Trackers.TrackerMode.TOTAL -> SboTimerManager.timerTotal
+            Trackers.TrackerMode.EVENT -> SboTimerManager.timerMayor
+            Trackers.TrackerMode.SESSION -> SboTimerManager.timerSession
             else -> SboTimerManager.timerMayor
         }
         val totalBurrows = tracker.items.TOTAL_BURROWS
-        val totalProfitValue = totalProfit(tracker)
+        val totalProfitValue = shownProfit(tracker)
         val playTimeHrs = tracker.items.TIME.toDouble() / TimeUnit.HOURS.toMillis(1)
-        val totalEvents = SBOConfigBundle.pastDianaEventsData.events.size
+        val totalEvents = DataManager.pastDianaEventsData.events.size
 
-        val burrowsPerHr = Helper.getBurrowsPerHr(tracker, timer)
-        val bphText = if (burrowsPerHr.isNaN() || burrowsPerHr == 0.0) "" else " $GRAY[$AQUA$burrowsPerHr$GRAY/${AQUA}hr$GRAY]"
+        val burrowsPerHr = DianaRates.getBurrowsPerHr(tracker, timer)
+        val bphText = if (burrowsPerHr.isNaN()) "" else " $GRAY[$AQUA$burrowsPerHr$GRAY/${AQUA}hr$GRAY]"
 
-        val profitPerHr = if (playTimeHrs > 0) Helper.formatNumber(totalProfitValue / playTimeHrs) else 0.0
-        val profitPerBurrow = if (totalBurrows > 0) Helper.formatNumber(totalProfitValue / totalBurrows) else 0.0
-
-        val screenOpen = isCraftingOpen || isCraftingScreenOpen()
+        val profitPerHr = NumberUtil.formatNumber(if (playTimeHrs > 0) totalProfitValue / playTimeHrs else 0.0)
+        val profitPerBurrow = if (totalBurrows > 0) NumberUtil.formatNumber(totalProfitValue / totalBurrows) else 0.0
 
         val stats = mutableListOf(
-            OverlayTextLine("${GRAY}Total Burrows: $AQUA${Helper.formatNumber(totalBurrows, true)}$bphText"),
+            OverlayTextLine("${GRAY}Burrows: $AQUA${NumberUtil.formatNumber(totalBurrows, withCommas = true)}$bphText"),
             createCoinLine(tracker),
-            createProfitLine(totalProfitValue, profitPerHr, profitPerBurrow)
+            createProfitLine(totalProfitValue, profitPerHr, profitPerBurrow, tracker)
         )
 
         stats.add(timerLine)
-        if (type == Diana.Tracker.TOTAL) stats.add(OverlayTextLine("${YELLOW}Total Events: $AQUA$totalEvents"))
-        if (screenOpen && type == Diana.Tracker.SESSION) stats.add(resetSession)
+        if (type == Trackers.TrackerMode.TOTAL) stats.add(OverlayTextLine("${YELLOW}Total Events: $AQUA$totalEvents"))
 
         return stats
     }
 
     private fun createCoinLine(tracker: DianaTracker): OverlayTextLine {
-        return OverlayTextLine("${GOLD}Total Coins: $AQUA${Helper.formatNumber(tracker.items.COINS)}")
+        return OverlayTextLine("${GOLD}Raw Coins: $AQUA${NumberUtil.formatNumber(tracker.items.COINS)}")
             .onHover { drawContext, textRenderer ->
-                val scaleFactor = mc.window.scaleFactor
-                val mouseX = mc.mouse.x / scaleFactor
-                val mouseY = mc.mouse.y / scaleFactor
-                RenderUtils2D.drawHoveringString(drawContext,
-                    "$YELLOW${BOLD}Coin Break Down:\n" +
-                            "${GOLD}Treasure: $AQUA${Helper.formatNumber(tracker.items.COINS - tracker.items.FISH_COINS - tracker.items.SCAVENGER_COINS)}\n" +
-                            "${GOLD}Four-Eyed Fish: $AQUA${Helper.formatNumber(tracker.items.FISH_COINS)}\n" +
-                            "${GOLD}Scavenger: $AQUA${Helper.formatNumber(tracker.items.SCAVENGER_COINS)}",
-                    mouseX, mouseY, textRenderer, overlay.scale)
+                val scaleFactor = mc.window.guiScale
+                val mouseX = mc.mouseHandler.xpos() / scaleFactor
+                val mouseY = mc.mouseHandler.ypos() / scaleFactor
+                RenderUtils2D.drawHoveringString(
+                    drawContext,
+                    coinBreakdown(tracker),
+                    mouseX, mouseY, textRenderer
+                )
             }
     }
 
-    private fun createProfitLine(totalProfitValue: Long, profitPerHr: Any, profitPerBurrow: Any): OverlayTextLine {
-        return OverlayTextLine("${YELLOW}Total Profit: $AQUA${Helper.formatNumber(totalProfitValue)} coins")
+    private fun createProfitLine(totalProfitValue: Long, profitPerHr: Any, profitPerBurrow: Any, tracker: DianaTracker): OverlayTextLine {
+        val pphText = if (profitPerHr == "NaN" || profitPerHr == "0.0") "" else "$GRAY[$AQUA$profitPerHr$GRAY/${AQUA}hr$GRAY]"
+        return OverlayTextLine("${YELLOW}Profit: $AQUA${NumberUtil.formatNumber(totalProfitValue)} $pphText")
             .onHover { drawContext, textRenderer ->
-                val scaleFactor = mc.window.scaleFactor
-                val mouseX = mc.mouse.x / scaleFactor
-                val mouseY = mc.mouse.y / scaleFactor
-                RenderUtils2D.drawHoveringString(drawContext,
-                    "$GOLD$profitPerHr coins/hr\n" +
-                            "$GOLD$profitPerBurrow coins/burrow",
-                    mouseX, mouseY, textRenderer, overlay.scale)
+                val scaleFactor = mc.window.guiScale
+                val mouseX = mc.mouseHandler.xpos() / scaleFactor
+                val mouseY = mc.mouseHandler.ypos() / scaleFactor
+                RenderUtils2D.drawHoveringString(drawContext, profitBreakdown(profitPerHr, profitPerBurrow, tracker), mouseX, mouseY, textRenderer)
             }
     }
 
-    fun totalProfit(tracker: DianaTracker): Long {
-        var totalProfit = 0L
-        for (item in tracker.items::class.java.declaredFields) {
-            item.isAccessible = true
-            val itemName = item.name
-            if (itemName == "TIME" || itemName == "TOTAL_BURROWS" || itemName == "COINS" || itemName == "SCAVENGER_COINS" || itemName == "FISH_COINS" || itemName == "CHIMERA_LS") continue
-            val itemValue = item.get(tracker.items) as Int
-            if (itemValue <= 0) continue
-            val itemPrice = Helper.getItemPrice(itemName)
-            if (itemPrice > 0) {
-                totalProfit += itemPrice * itemValue
-            }
+    /** The item profit plus the coins. Coins a CoA consumed are never tracked, see [CrownOfAvarice.consumesCoins]. The CoA profit is not in here, see [shownProfit]. */
+    fun totalProfit(tracker: DianaTracker): Long = profitByItem(tracker).values.sum() + tracker.items.COINS
+
+    private val excludedProfitFields = setOf(
+        "TIME",
+        "TOTAL_BURROWS",
+        "COINS",
+        "SCAVENGER_COINS",
+        "FISH_COINS",
+        "COA_COINS",
+        "CURRENT_COA_START_COINS",
+        "COA_TIME",
+        "COA_MAXED"
+    )
+
+    /** Used up items (shurikens), their worth counts against the profit. */
+    private val lossFields = LOOT_ITEMS.asSequence().filter { it.negativeValue }.map { it.id }.toSet()
+
+    private val profitFields = DianaItemsData::class.java.declaredFields
+        .asSequence()
+        .filterNot { it.name in excludedProfitFields }
+        .map { field ->
+            field.isAccessible = true
+            field to field.name.replace("_LS", "")
         }
-        return totalProfit + tracker.items.COINS + Helper.getItemPrice("CHIMERA", tracker.items.CHIMERA_LS)
+        .toList()
+
+    /** Coins worth of every dropped item with a price (field name without "_LS", lootshare drops added in), coins not included. */
+    fun profitByItem(tracker: DianaTracker): Map<String, Long> {
+        val profit = HashMap<String, Long>()
+
+        for ((field, itemName) in profitFields) {
+            val itemValue = field.getInt(tracker.items)
+            if (itemValue <= 0) continue
+
+            val itemPrice = ItemPrices.getItemPrice(itemName)
+            if (itemPrice <= 0) continue
+
+            val sign = if (field.name in lossFields) -1 else 1
+            profit[itemName] = (profit[itemName] ?: 0L) + sign * itemPrice * itemValue
+        }
+
+        return profit
     }
 
-    fun updateTimerText() {
-        val type = Diana.lootTracker
+    private fun formatPlaytime(milliseconds: Long): String =
+        TimeUtil.formatTime(milliseconds, hoursInsteadOfDays = Trackers.lootPlaytimeInHours)
+
+    private fun updateTimerText() {
+        val type = Trackers.lootTracker
         val tracker = when (type) {
-            Diana.Tracker.TOTAL -> SBOConfigBundle.dianaTrackerTotalData
-            Diana.Tracker.EVENT -> SBOConfigBundle.dianaTrackerMayorData
-            Diana.Tracker.SESSION -> SBOConfigBundle.dianaTrackerSessionData
-            Diana.Tracker.OFF -> {
+            Trackers.TrackerMode.TOTAL -> DataManager.dianaTrackerTotalData
+            Trackers.TrackerMode.EVENT -> DataManager.dianaTrackerMayorData
+            Trackers.TrackerMode.SESSION -> DataManager.dianaTrackerSessionData
+            Trackers.TrackerMode.OFF -> {
                 timerLine.text = ""
                 return
             }
         }
 
         val timer = when (type) {
-            Diana.Tracker.TOTAL -> SboTimerManager.timerTotal
-            Diana.Tracker.EVENT -> SboTimerManager.timerMayor
-            Diana.Tracker.SESSION -> SboTimerManager.timerSession
-            else -> return
+            Trackers.TrackerMode.TOTAL -> SboTimerManager.timerTotal
+            Trackers.TrackerMode.EVENT -> SboTimerManager.timerMayor
+            Trackers.TrackerMode.SESSION -> SboTimerManager.timerSession
+            Trackers.TrackerMode.OFF -> {
+                timerLine.text = ""
+                return
+            }
         }
 
-        val formattedTime = Helper.formatTime(tracker.items.TIME)
-        val text = if (timer.running) {
+        val formattedTime = formatPlaytime(tracker.items.TIME)
+        val text = if (timer.isRunning()) {
             "${YELLOW}Playtime: $AQUA$formattedTime"
         } else {
-            "${YELLOW}Playtime: $AQUA$formattedTime ${GRAY}[${RED}PAUSED${GRAY}]"
+            "${YELLOW}Playtime: $AQUA$formattedTime $GRAY[${RED}PAUSED$GRAY]"
         }
         timerLine.text = text
     }
+
 }

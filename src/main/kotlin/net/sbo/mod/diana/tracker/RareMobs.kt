@@ -1,0 +1,139 @@
+package net.sbo.mod.diana.tracker
+
+import net.sbo.mod.diana.DianaMobDetect
+import net.sbo.mod.diana.achievements.AchievementManager.unlockAchievement
+import net.sbo.mod.diana.guide.menus.KnownPet
+import net.sbo.mod.diana.guide.menus.PetReader
+import net.sbo.mod.settings.categories.Drops
+import net.sbo.mod.utils.chat.Chat
+import net.sbo.mod.utils.data.DataManager.dianaStatsData
+import net.sbo.mod.utils.data.DataManager.dianaTrackerTotalData
+import net.sbo.mod.utils.data.configs.diana.DianaStatsData
+import kotlin.reflect.KMutableProperty1
+import net.sbo.mod.utils.time.TimeUtil
+
+/** Mob spawns: the since counters and b2b streaks of the rare mobs. */
+internal object RareMobs {
+    private class RareMob(
+        val b2bName: String,
+        val sinceName: String,
+        val mobsSince: KMutableProperty1<DianaStatsData, Int>,
+        val lastDate: KMutableProperty1<DianaStatsData, Long>,
+        val b2b: KMutableProperty1<DianaStatsData, Boolean>,
+        val b2bAch: Int,
+        val b2b2bAch: Int,
+        val requiresMythicGriffin: Boolean,
+        /** Counts the spawn for the mob's drops. */
+        val countForDrops: DianaStatsData.() -> Unit,
+    ) {
+        /** An unknown pet counts as able to spawn the mob. */
+        fun canSpawnWith(pet: KnownPet?): Boolean = pet == null || pet.type == "GRIFFIN" &&
+            (pet.tier == "MYTHIC" || !requiresMythicGriffin && pet.tier == "LEGENDARY")
+    }
+
+    private val rareMobs = mapOf(
+        "King Minos" to RareMob(
+            "King Minos", "a King", DianaStatsData::mobsSinceKing, DianaStatsData::lastKingDate, DianaStatsData::b2bKing,
+            b2bAch = 87, b2b2bAch = 117, requiresMythicGriffin = true,
+        ) {
+            kingSinceWool += 1
+            if (kingSinceWool >= 2) b2bWool = false
+        },
+        "Manticore" to RareMob(
+            "Manticore", "a Manticore", DianaStatsData::mobsSinceManti, DianaStatsData::lastMantiDate, DianaStatsData::b2bManti,
+            b2bAch = 109, b2b2bAch = 110, requiresMythicGriffin = true,
+        ) {
+            mantiSinceCore += 1
+            mantiSinceStinger += 1
+            if (mantiSinceCore >= 2) b2bCore = false
+            if (mantiSinceStinger >= 2) b2bStinger = false
+        },
+        "Minos Inquisitor" to RareMob(
+            "Inquisitor", "a Minos Inquisitor", DianaStatsData::mobsSinceInq, DianaStatsData::lastInqDate, DianaStatsData::b2bInq,
+            b2bAch = 6, b2b2bAch = 7, requiresMythicGriffin = false,
+        ) {
+            inqsSinceChim += 1
+            if (inqsSinceChim >= 2) b2bChim = false
+        },
+        "Sphinx" to RareMob(
+            "Sphinx", "a Sphinx", DianaStatsData::mobsSinceSphinx, DianaStatsData::lastSphinxDate, DianaStatsData::b2bSphinx,
+            b2bAch = 107, b2b2bAch = 108, requiresMythicGriffin = false,
+        ) {
+            sphinxSinceFood += 1
+            if (sphinxSinceFood >= 2) b2bFood = false
+            sphinxSinceLooting += 1
+            if (sphinxSinceLooting >= 2) b2bLooting = false
+        },
+    )
+    private val plainMobs = setOf("Gaia Construct", "Harpy", "Cretan Bull", "Stranded Nymph", "Siamese Lynxes", "Minos Hunter")
+
+    fun countSpawn(mob: String, fromCocoon: Boolean) {
+        val pet = PetReader.summonedPet()?.pet
+        when (mob) {
+            in rareMobs -> onRareSpawn(mob, rareMobs.getValue(mob), fromCocoon, pet)
+            "Minos Champion" -> {
+                dianaStatsData.champsSinceRelic += 1
+                Tracker.trackMob(mob, pet)
+            }
+            "Minotaur" -> {
+                dianaStatsData.minotaursSinceStick += 1
+                if (dianaStatsData.minotaursSinceStick >= 2) dianaStatsData.b2bStick = false
+                Tracker.trackMob(mob, pet)
+            }
+            in plainMobs -> Tracker.trackMob(mob, pet)
+            else -> Chat.chat("§6[SBO] §cUnknown diana mob spawned: $mob. Please report this.")
+        }
+    }
+
+    /** Count every mob when the pet is unknown. An observed rare spawn always counts toward its own streak. */
+    fun countMob(stats: DianaStatsData, pet: KnownPet?, spawnedMob: String? = null) {
+        for ((name, rare) in rareMobs) {
+            if (name != spawnedMob && !rare.canSpawnWith(pet)) continue
+            val mobsSince = rare.mobsSince.get(stats) + 1
+            rare.mobsSince.set(stats, mobsSince)
+            if (mobsSince >= 2) rare.b2b.set(stats, false)
+        }
+    }
+
+    private fun onRareSpawn(mob: String, rare: RareMob, fromCocoon: Boolean, pet: KnownPet?) {
+        val previousCount = Counters.totalCount(mob.toItemId())
+        DianaMobDetect.onRareSpawn(mob, fromCocoon)
+        Tracker.trackMob(mob, pet)
+        rare.countForDrops(dianaStatsData)
+
+        val mobsSince = rare.mobsSince.value
+        if (Drops.sendSinceMessage) {
+            val lastDate = rare.lastDate.value
+            val time = if (lastDate != 0L) " and §c${TimeUtil.formatTime(dianaTrackerTotalData.items.TIME - lastDate)} §e" else " "
+            Chat.chat("§6[SBO] §eTook §c$mobsSince §eMobs${time}to get ${rare.sinceName}!")
+        }
+        rare.lastDate.value = dianaTrackerTotalData.items.TIME
+
+        announceB2b(rare.b2bName, mobsSince, previousCount, rare.b2b, rare.b2bAch, rare.b2b2bAch)
+        rare.mobsSince.value = 0
+    }
+
+    /** Returns whether the current result continues a streak. The lifetime count excludes the current result. */
+    fun announceB2b(
+        name: String,
+        since: Int,
+        previousCount: Int,
+        b2b: KMutableProperty1<DianaStatsData, Boolean>,
+        b2bAch: Int?,
+        b2b2bAch: Int?,
+    ): Boolean {
+        if (previousCount < 1 || since >= 2) b2b.value = false
+        if (since != 1 || previousCount < 1) return false
+
+        // Older versions could set the flag on the very first result.
+        if (b2b.value && previousCount >= 2) {
+            Chat.chat("§6[SBO] §cb2b2b $name!")
+            b2b2bAch?.let { unlockAchievement(it) }
+        } else {
+            Chat.chat("§6[SBO] §cb2b $name!")
+            b2bAch?.let { unlockAchievement(it) }
+            b2b.value = true
+        }
+        return true
+    }
+}

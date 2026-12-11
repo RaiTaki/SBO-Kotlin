@@ -1,140 +1,126 @@
 package net.sbo.mod.utils.data
 
-import gg.essential.elementa.UIComponent
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.JsonPrimitive
 
 @Serializable
-data class GetAllParties(
+data class AchievementStatsResponse(
     @SerialName("Success")
     val success: Boolean = false,
 
-    @SerialName("Parties")
-    val parties: List<Party> = emptyList()
-)
-
-@Serializable
-data class PartyInfo(
-    @SerialName("Success")
-    val success: Boolean = false,
-
-    @SerialName("PartyInfo")
-    val partyInfo: List<PartyPlayerStats> = emptyList(),
-)
-
-@Serializable
-data class PartyAddResponse(
-    @SerialName("Success")
-    val success: Boolean = false,
-
-    @SerialName("Message")
-    val message: String? = null,
-
-    @SerialName("PartyInfo")
-    val partyInfo: List<PartyPlayerStats>? = null,
-
-    @SerialName("PartyReqs")
-    val partyReqs: Reqs? = null,
+    @SerialName("Stats")
+    val stats: AchievementStats? = null,
 
     @SerialName("Error")
     val error: String? = null
 )
 
 @Serializable
-data class PartyUpdateResponse(
+data class CloudUploadRequest(
+    val data: String,
+    val baseVersion: Int,
+    val force: Boolean = false
+)
+
+@Serializable
+data class CloudEnvelope(
+    val v: Int = 1,
+    val counter: Long,
+    val files: Map<String, String>,
+    val sig: String? = null
+)
+
+@Serializable
+data class CloudUploadResponse(
     @SerialName("Success")
     val success: Boolean = false,
-
-    @SerialName("Message")
-    val message: String? = null,
-
-    @SerialName("PartyReqs")
-    val partyReqs: Reqs? = null,
-
     @SerialName("Error")
-    val error: String? = null
+    val error: String? = null,
+    @SerialName("Code")
+    val code: String? = null,
+    @SerialName("Conflict")
+    val conflict: Boolean = false,
+    val version: Int = 0
+)
+
+@Serializable
+data class CloudSlotResponse(
+    @SerialName("Success")
+    val success: Boolean = false,
+    @SerialName("Error")
+    val error: String? = null,
+    val data: String = "",
+    val version: Int = 0,
+    val updatedAt: Long = 0
+)
+
+@Serializable
+data class CloudSlotMeta(
+    val slot: String,
+    val version: Int,
+    val size: Int,
+    val updatedAt: Long
+)
+
+@Serializable
+data class CloudStatusResponse(
+    @SerialName("Success")
+    val success: Boolean = false,
+    @SerialName("Error")
+    val error: String? = null,
+    @SerialName("Code")
+    val code: String? = null,
+    val slots: List<CloudSlotMeta> = emptyList()
 )
 
 @Serializable
 data class HypixelBazaarResponse(
-    val success: Boolean = false,
-    val lastUpdated: Long = 0,
+    // val success: Boolean = false,
+    // val lastUpdated: Long = 0,
     val products: Map<String, Product> = emptyMap()
 )
 
 @Suppress("PropertyName")
 @Serializable
 data class Product(
-    val product_id: String,
-    val sell_summary: List<SummaryItem>,
-    val buy_summary: List<SummaryItem>,
+    // val product_id: String,
+    // val sell_summary: List<SummaryItem>,
+    // val buy_summary: List<SummaryItem>,
     val quick_status: QuickStatus
 )
 
+/*
 @Serializable
 data class SummaryItem(
     val amount: Int,
     val pricePerUnit: Double,
     val orders: Int
 )
+*/
 
 @Serializable
 data class QuickStatus(
-    val productId: String,
+    // val productId: String,
     val sellPrice: Double,
-    val sellVolume: Int,
-    val sellMovingWeek: Int,
-    val sellOrders: Int,
-    val buyPrice: Double,
-    val buyVolume: Int,
-    val buyMovingWeek: Int,
-    val buyOrders: Int
+    val buyPrice: Double
+    // val sellVolume: Int,
+    // val sellMovingWeek: Int,
+    // val sellOrders: Int,
+    // val buyVolume: Int,
+    // val buyMovingWeek: Int,
+    // val buyOrders: Int
 )
 
 @Serializable
-data class Party(
-    @SerialName("partyinfo")
-    val partyInfo: List<PartyPlayerStats>,
-    val reqs: Reqs,
-    val leader: String,
-    @SerialName("partymembers")
-    val partyMembersCount: Int,
-    val leaderName: String,
-    val note: String,
-    val partySize: Int
-)
-
-
-@Serializable
-data class PartyPlayerStats(
+data class AchievementStats(
     val name: String = "",
     val sbLvl: Int = -1,
     val eman9: Boolean = false,
-    val looting5daxe: Boolean = false,
-    val emanLvl: Int = 0,
-    val warnings: List<String> = emptyList(),
-    val uuid: String = "",
-    val clover: Boolean = false,
-    val daxeLootingLvl: Int = 0,
-    val daxeChimLvl: Int = 0,
-    val invApi: Boolean = false,
-    val magicalPower: Int = 0,
-    val enrichments: Int = 0,
-    val missingEnrichments: Int = 0,
-    val griffinRarity: String = "",
-    val griffinItem: JsonPrimitive? = null,
+    val mythosKills: Int = 0,
     val killLeaderboard: Int = 999999,
-    val mythosKills: Int = 0
-)
-
-@Serializable
-data class Reqs(
-    val lvl: Int = -1,
-    val kills: Int = 0,
-    val eman9: Boolean = false,
-    val looting5: Boolean = false,
-    val mp: Int = 0
+    // Bestiary kills per Diana mob, keyed by Hypixel's mob id
+    val mythosBestiary: Map<String, Int> = emptyMap(),
+    val dianaCarnivalMaxed: Boolean = false
 )
 
 @Serializable
@@ -181,12 +167,6 @@ data class CandidateData(
     @SerialName("name") val name: String,
     @SerialName("perks") val perks: List<PerkData>,
     @SerialName("votes") val votes: Int? = null
-)
-
-data class HighlightElement(
-    val page: String,
-    val obj: UIComponent,
-    val type: String
 )
 
 data class Item(

@@ -1,18 +1,21 @@
 package net.sbo.mod.overlays
 
-import net.minecraft.util.Formatting
-import net.minecraft.util.Formatting.UNDERLINE
+import net.minecraft.ChatFormatting
+import net.minecraft.ChatFormatting.UNDERLINE
 import net.sbo.mod.utils.overlay.OverlayTextLine
 
 object OverlayUtils {
     data class LootItemData(
         val id: String,
         val name: String,
-        val color: Formatting,
+        val color: ChatFormatting,
         val combined: Boolean = false,
         val dropMobId: String? = null,
         val dropMobLsId: String? = null,
-        val isRarerDrop: Boolean = false
+        val isRarerDrop: Boolean = false,
+        val negativeValue: Boolean = false,
+        // The name in the compact look, only the main loot has one
+        val short: String? = null
     )
 
     internal fun createClickableTextLine(
@@ -32,3 +35,4 @@ object OverlayUtils {
         return line
     }
 }
+

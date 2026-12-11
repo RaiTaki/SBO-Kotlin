@@ -1,54 +1,77 @@
 package net.sbo.mod.settings.categories
 
-import com.teamresourceful.resourcefulconfigkt.api.CategoryKt
-import net.sbo.mod.SBOKotlin.mc
-import net.sbo.mod.utils.overlay.OverlayEditScreen
+import net.sbo.mod.SBO.mc
+import net.sbo.mod.config.Category
+import net.sbo.mod.guis.ResetDataGui
+import net.sbo.mod.guis.SoundsGui
 
-object General : CategoryKt("General") {
-    enum class HideOwnWaypoints {
-        NORMAL, INQ, MANTICORE, KING, SPHINX
+object General : Category("General") {
+
+    override val description = "SBO itself: Toggle Everything Off, new settings, achievements, sounds and your data."
+
+    override val section = "SBO"
+    override val sharedByDefault = false
+
+    var toggleEverythingOff by boolean(false) {
+        this.name = literal("Toggle Everything Off")
+        this.since = "0.8.1-beta.2"
+        this.description = literal("Temporarily switches off boolean settings and modes with an Off option. Turn it off to resume using your saved settings.")
     }
 
     init {
-        separator {
-            this.title = "Overlays"
+        sub {
+            this.title = "New Settings"
         }
     }
 
-    var bobberOverlay by boolean(false) {
-        this.name = Translated("Bobber Overlay")
-        this.description = Translated("Tracks the number of bobbers near you /sboguis to move the overlay")
-    }
-
-    var legionOverlay by boolean(false) {
-        this.name = Translated("Legion Overlay")
-        this.description = Translated("Tracks the players near you for legion buff /sboguis to move the overlay")
+    var disableNewSettings by boolean(false) {
+        this.name = literal("New Settings Start Off")
+        this.inverted = true
+        this.description = literal("New features start switched off after an update. What's New in the settings lists them, turn on the ones you want.")
     }
 
     init {
+        sub {
+            this.title = "Achievements"
+        }
+    }
+
+    var disableAchievements by boolean(false) {
+        this.name = literal("Disable Achievements")
+        this.inverted = true
+        this.description = literal("No chat message, title or sound when you unlock an achievement. They still count in the background.")
+    }
+
+    var achievementsButton by boolean(true) {
+        this.name = literal("Pause Menu Button")
+        this.description = literal("Shows the SBO Achievements button in the pause menu.")
+    }
+
+    init {
+        sub {
+            this.title = "Sounds"
+        }
+
         button {
-            title = "Move GUI's"
-            text = "Move GUI's"
-            description = "Opens Gui Move Menu you can use /sboguis too"
+            title = "Sound Settings"
+            text = "Configure"
+            description = "Open the sound GUI: sounds, volumes, master volume and the sound folder."
             onClick {
-                mc.send {
-                    mc.setScreen(OverlayEditScreen())
-                }
+                SoundsGui.open()
             }
         }
 
-        separator {
-            this.title = "Waypoints"
+        sub {
+            this.title = "Your Data"
         }
-    }
 
-    var hideOwnWaypoints by select<HideOwnWaypoints> {
-        this.name = Translated("Hide Own Waypoints")
-        this.description = Translated("Hides waypoints you created")
-    }
-
-    var patcherWaypoints by boolean(true) {
-        this.name = Translated("Waypoints From Chat")
-        this.description = Translated("Creates waypoints from chat messages (format: x: 20, y: 60, z: 80)")
+        button {
+            title = "Reset Data"
+            text = "Open"
+            description = "Resets settings, trackers or other data on this PC, in the cloud or both. Also /sboresetdata."
+            onClick {
+                mc.schedule { ResetDataGui.open() }
+            }
+        }
     }
 }

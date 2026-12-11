@@ -1,160 +1,739 @@
 package net.sbo.mod.diana
 
-import com.mojang.authlib.properties.Property
-import net.minecraft.component.DataComponentTypes
-import net.minecraft.component.type.ProfileComponent
-import net.minecraft.entity.EquipmentSlot
-import net.minecraft.entity.decoration.ArmorStandEntity
-import net.minecraft.item.ItemStack
-import net.sbo.mod.utils.events.Register
-import net.sbo.mod.SBOKotlin.mc
-import net.sbo.mod.settings.categories.Customization
-import net.sbo.mod.settings.categories.Diana
-import net.sbo.mod.utils.Helper.getSecondsPassed
-import net.sbo.mod.utils.Helper.lastCocoon
-import net.sbo.mod.utils.Helper.lastInqDeath
-import net.sbo.mod.utils.Helper.lastKingDeath
-import net.sbo.mod.utils.Helper.lastMantiDeath
-import net.sbo.mod.utils.Helper.lastSphinxDeath
-import net.sbo.mod.utils.Helper.showTitle
-import net.sbo.mod.utils.Helper.sleep
-import net.sbo.mod.utils.Player
+import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap
+import it.unimi.dsi.fastutil.ints.IntOpenHashSet
+import net.minecraft.world.entity.Entity
+import net.minecraft.world.entity.LivingEntity
+import net.minecraft.world.entity.decoration.ArmorStand
+import net.minecraft.world.entity.player.Player
+import net.minecraft.world.phys.Vec3
+import net.sbo.mod.SBO.mc
+import net.sbo.mod.diana.tracker.Tracker
+import net.sbo.mod.partyfinder.PartyFinderManager
+import net.sbo.mod.settings.categories.RareMobs
+import net.sbo.mod.utils.game.World.isValidEntityInHub
+import net.sbo.mod.utils.TextUtil.removeFormatting
+import net.sbo.mod.utils.chat.Chat.showTitle
+import net.sbo.mod.utils.events.TickScheduler.sleep
 import net.sbo.mod.utils.SoundHandler.playCustomSound
+import net.sbo.mod.utils.game.World
 import net.sbo.mod.utils.chat.Chat
 import net.sbo.mod.utils.chat.ChatUtils.formattedString
+import net.sbo.mod.utils.chat.RetryTag
+import net.sbo.mod.utils.data.DataManager
+import net.sbo.mod.utils.events.DianaEvents
+import net.sbo.mod.utils.events.Register
 import net.sbo.mod.utils.events.SBOEvent
 import net.sbo.mod.utils.events.annotations.SboEvent
 import net.sbo.mod.utils.events.impl.entity.DianaMobDeathEvent
 import net.sbo.mod.utils.events.impl.entity.EntityLoadEvent
 import net.sbo.mod.utils.events.impl.entity.EntityUnloadEvent
-import net.sbo.mod.utils.game.World
+import net.sbo.mod.utils.events.impl.game.WorldChangeEvent
+import net.sbo.mod.utils.math.SboVec
 import net.sbo.mod.utils.overlay.Overlay
 import net.sbo.mod.utils.overlay.OverlayExamples
 import net.sbo.mod.utils.overlay.OverlayTextLine
-import kotlin.collections.first
+import net.sbo.mod.utils.waypoint.WaypointManager
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+import java.util.regex.Pattern
+import kotlin.math.abs
 import kotlin.math.roundToInt
+import net.sbo.mod.utils.Player as SboPlayer
+import net.sbo.mod.utils.TextUtil
+import net.sbo.mod.utils.events.annotations.SboModule
+import net.sbo.mod.settings.categories.ChatSettings
 
+@SboModule
 object DianaMobDetect {
-    private val tracked = mutableMapOf<Int, ArmorStandEntity>()
-    private val defeated = mutableSetOf<Int>()
-    private val mobHpOverlay: Overlay = Overlay("mythosMobHp", 10f, 10f, 1f, listOf("Chat screen"), OverlayExamples.mythosMobHpExample).setCondition { Diana.mythosMobHp }
+    private val cocoonedMobRegex = Pattern.compile("^§a§lCAUGHT!.*?You cocooned a (?<name>.+?)!.*$")
+
+    private const val MYTHO_MOB_TYPE_CHAR = ""
+
+    private const val ANNOUNCE_DELAY_MS = 5_000L
+
+    private val NAME_CHECK_TIMEOUT_NS = TimeUnit.SECONDS.toNanos(1L)
+    private val OWN_SPAWN_WINDOW_NS = TimeUnit.SECONDS.toNanos(5L)
+    private val SCAN_HOLD_WINDOW_NS = TimeUnit.SECONDS.toNanos(5L)
+    private val SPHINX_SPAWN_WINDOW_NS = TimeUnit.MINUTES.toNanos(2L)
+    internal val COCOON_HATCH_WINDOW_NS = TimeUnit.SECONDS.toNanos(20L)
+    private const val OWN_SPAWN_DISTANCE = 20.0
+    private const val CLOSE_SPAWN_DISTANCE = 6.0
+    private const val SPAWN_DISTANCE_MARGIN = 2.0
+    private val COLLECT_CANDIDATES_NS = TimeUnit.MILLISECONDS.toNanos(500L)
+    private val CLOSE_SPAWN_TIME_NS = TimeUnit.MILLISECONDS.toNanos(500L)
+    private val SPAWN_TIME_MARGIN_NS = TimeUnit.MILLISECONDS.toNanos(250L)
+
+    private data class UnconfirmedMob(val entity: ArmorStand, val spawnTimeNs: Long, val loadPos: Vec3)
+    private class TrackedMob(
+        val entity: ArmorStand,
+        val loadTimeNs: Long,
+        val loadPos: Vec3,
+        val confirmedAtNs: Long,
+        var name: String,
+    ) {
+        var suppressSpawnAlert = false
+    }
+    internal class RareMobShare(val pos: SboVec, val partySession: Long?) {
+        private var confirmed = false
+
+        fun confirm(pos: SboVec, fromParty: Boolean, currentPartySession: Long) {
+            if (this.pos == pos && fromParty == (partySession != null) &&
+                (partySession == null || partySession == currentPartySession)) confirmed = true
+        }
+
+        fun wasSharedWith(currentPartySession: Long): Boolean =
+            confirmed && (partySession == null || partySession == currentPartySession)
+    }
+
+    internal class OwnSpawn(val type: RareMob, val pos: SboVec, val timeNs: Long, private val fromCocoon: Boolean = false) {
+        private data class Candidate(val uuid: UUID, val distance: Double, val delayNs: Long)
+
+        val matchWindowNs = when {
+            type == RareMob.SPHINX -> SPHINX_SPAWN_WINDOW_NS
+            fromCocoon -> COCOON_HATCH_WINDOW_NS
+            else -> OWN_SPAWN_WINDOW_NS
+        }
+        var standUuid: UUID? = null
+        var share: RareMobShare? = null
+        private val candidates = mutableMapOf<UUID, Candidate>()
+        private var firstCandidateAtNs: Long? = null
+        val candidateUuids: Set<UUID> get() = candidates.keys
+
+        fun distanceTo(loadPos: Vec3): Double = pos.distanceTo(loadPos.x, loadPos.y, loadPos.z)
+
+        fun shouldHoldScan(now: Long): Boolean = now - timeNs <= SCAN_HOLD_WINDOW_NS
+
+        fun canMatch(loadTimeNs: Long, confirmedAtNs: Long, now: Long): Boolean =
+            now - timeNs <= matchWindowNs && confirmedAtNs - timeNs >= 0 &&
+                loadTimeNs - timeNs >= if (fromCocoon) 0L else -NAME_CHECK_TIMEOUT_NS
+
+        fun observeCandidate(uuid: UUID, distance: Double, loadTimeNs: Long, now: Long) {
+            if (uuid in candidates) return
+            if (firstCandidateAtNs == null) firstCandidateAtNs = now
+            candidates[uuid] = Candidate(uuid, distance, abs(loadTimeNs - timeNs))
+        }
+
+        fun findMatch(now: Long, owned: Set<UUID>): UUID? {
+            val firstSeen = firstCandidateAtNs ?: return null
+            if (now - firstSeen < COLLECT_CANDIDATES_NS && now - timeNs <= matchWindowNs) return null
+
+            // Keep candidates that died or unloaded in the comparison. Their absence is not evidence of ownership.
+            val unclaimed = candidates.values.filter { it.uuid !in owned }
+            val nearest = unclaimed.minByOrNull { it.distance } ?: return null
+            if (unclaimed.size == 1) return nearest.uuid
+            if (nearest.distance <= CLOSE_SPAWN_DISTANCE &&
+                unclaimed.all { it === nearest || it.distance - nearest.distance >= SPAWN_DISTANCE_MARGIN }
+            ) return nearest.uuid
+
+            // The Sphinx question and cocoon hatch can delay the combat stand well after the spawn chat.
+            if (fromCocoon || type == RareMob.SPHINX) return null
+            val timely = unclaimed.minBy { it.delayNs }
+            return timely.uuid.takeIf {
+                timely.distance <= CLOSE_SPAWN_DISTANCE && timely.distance - nearest.distance < SPAWN_DISTANCE_MARGIN &&
+                    timely.delayNs <= CLOSE_SPAWN_TIME_NS && unclaimed.all { it === timely || it.delayNs - timely.delayNs >= SPAWN_TIME_MARGIN_NS }
+            }
+        }
+    }
+
+    private val unconfirmed = Int2ObjectOpenHashMap<UnconfirmedMob>()
+    private val tracked = Int2ObjectOpenHashMap<TrackedMob>()
+    private val pendingOwnSpawns = mutableListOf<OwnSpawn>()
+    private val ownStandUuids = mutableSetOf<UUID>()
+    private val unresolvedOwnStandUuids = mutableSetOf<UUID>()
+    private var latestRareSpawn: OwnSpawn? = null
+    private val defeated = IntOpenHashSet()
+    private val warned = IntOpenHashSet()
+
+    private val mobHpOverlay: Overlay = Overlay(name = "mythosMobHp", x = 10f, y = 10f, exampleView = OverlayExamples.mythosMobHpExample).setCondition { RareMobs.mythosMobHp }
+    private val noShurikenOverlay: Overlay = Overlay(name = "noShuriken", x = 10f, y = 10f, scale = 3f, exampleView = OverlayExamples.dianaStarlessMobExample).setCondition { RareMobs.noShurikenOverlay }
+
+    private val kingHitsRegex = """(?:§[0-9a-fk-or])*.*?(\d+)\s+Hits.*""".toRegex()
+
+    internal val rareMobNames: Set<String> = RareMob.entries.mapTo(mutableSetOf()) { it.display }
+    private val prefixes = setOf("Empyrean", "Exalted", "Runic", "Venerable", "Stalwart", "Blessed")
+
+    private fun fallbackRemovePrefix(mobName: String): String {
+        return prefixes.firstOrNull { mobName.startsWith("$it ") }
+            ?.let { mobName.removePrefix("$it ") }
+            ?: mobName
+    }
+
+    private fun findKingHits(name: String): MatchResult? {
+        if (!World.isInHub()) return null
+        if (!name.contains("Hits")) return null
+        if (name.contains("Jerry")) return null
+        return kingHitsRegex.find(name)
+    }
+
+    private fun isKingHitPhase(name: String) =
+        findKingHits(name) != null
+
+    private class HealthCache(private val name: String) {
+        private var parsed = false
+        private var cached: Double? = null
+
+        fun get(): Double? {
+            if (!parsed) {
+                cached = parseHealthFromName(name)
+                parsed = true
+            }
+
+            return cached
+        }
+    }
+
+    /**
+     * Essentially equal to the old version based on healthRegex = """([0-9]+(?:\.[0-9]+)?[MK]?)§f/""".toRegex(), but without the expensive Regex machinery.
+     */
+    private fun parseHealthFromName(name: String): Double? {
+        var i = 0
+
+        while (i < name.length) {
+            if (name[i] !in '0'..'9') {
+                i++
+                continue
+            }
+
+            val start = i
+
+            // Integer portion.
+            while (i < name.length && name[i] in '0'..'9') {
+                i++
+            }
+
+            // Optional decimal portion.
+            if (i + 1 < name.length && name[i] == '.' && name[i + 1] in '0'..'9') {
+                i++
+
+                while (i < name.length && name[i] in '0'..'9') {
+                    i++
+                }
+            }
+
+            val numberEnd = i
+
+            // Optional multiplier.
+            val multiplier = when {
+                i < name.length && name[i] == 'M' -> {
+                    i++
+                    1_000_000.0
+                }
+                i < name.length && name[i] == 'K' -> {
+                    i++
+                    1_000.0
+                }
+                else -> 1.0
+            }
+
+            if (name.startsWith("§f/", i)) {
+                return name.substring(start, numberEnd).toDoubleOrNull()?.times(multiplier)
+            }
+
+            // Regex.find also tries matches beginning inside the previous candidate.
+            i = start + 1
+        }
+
+        return null
+    }
+
+    private fun parseStarFromName(name: String): Boolean = name.contains("") || name.contains("✯") // mf rework update changed the shuriken icon to depend on resourcepack. still check for legacy to keep compatibility with RitualPractice
+
+    private fun shouldAlertForMob(name: String) = RareMob.fromName(name) != null && RareMobs.lowHpAlert && (RareMobs.hpAlert > 0.0 || RareMobs.soundHpAlert > 0.0)
+
+    fun Entity.toDebugString(): String {
+        val livingEntity = this as? LivingEntity
+
+        val health = livingEntity?.let {
+            " with health ${it.health}/${it.maxHealth}"
+        }.orEmpty()
+
+        val dead = livingEntity?.dead
+
+        val passengers = passengers
+            .takeIf { it.isNotEmpty() }
+            ?.joinToString(", ") { passenger ->
+                "${passenger.javaClass.simpleName} (${passenger.name.string})"
+            }
+            ?.let { " with passengers [$it]" }
+            .orEmpty()
+
+        val rider = vehicle
+            ?.let {
+                " riding ${it.javaClass.simpleName} (${it.name.string})"
+            }
+            .orEmpty()
+
+        return "Entity with type ${javaClass.simpleName} " +
+            "with name ${name.string} " +
+            "id=$id, " +
+            "uuidVersion=${uuid.version()}, " +
+            "dead=$dead, " +
+            "isAlive=$isAlive, " +
+            "isInvisible=$isInvisible" +
+            "$health$passengers$rider " +
+            "at x=$x,y=$y,z=$z"
+    }
 
     fun init() {
         mobHpOverlay.init()
-        Register.onTick(1) {
-            val world = mc.world ?: return@onTick
+        noShurikenOverlay.init()
+
+        Register.command("sbodebugentities") {
+            val level = mc.level ?: return@command
+
+            level.entitiesForRendering().forEach { entity ->
+                Chat.chat("§6[SBO] §e${entity.toDebugString()}")
+            }
+        }
+
+        Register.onChatMessageCancelable(
+            cocoonedMobRegex
+        ) { _, matchResult ->
+            val name = matchResult.group("name")
+            val cleanName = name.removeFormatting()
+
+            val rare = RareMob.fromName(cleanName)
+            val isRare = rare != null
+            val displayName =
+                rare?.display ?: fallbackRemovePrefix(cleanName) // rare.display returns already without prefix; otherwise the fallback would remove the prefix
+
+            var wasShared = false
+            // Check if cocooned mob is a diana mob by checking if it's either a rare mob or has the diana mob prefix like empyrean, then check if it is same as the last spawned mob of the player. The check is needed because otherwise we could track a rare mob someone else spawned and the player cocooned.
+            if ((isRare || prefixes.any { cleanName.startsWith("$it ") }) && Tracker.lastSpawnedMob == displayName) {
+                if (rare != null) {
+                    latestRareSpawn?.takeIf { it.type == rare }?.let { spawn ->
+                        wasShared = spawn.share?.wasSharedWith(PartyFinderManager.partyChatSession) == true
+                        latestRareSpawn = null
+                        if (pendingOwnSpawns.remove(spawn)) rememberUnresolvedCandidates(spawn)
+                    }
+                    // Rare mob kill time hook
+                    RareMobKillTime.onCocoonCaught(displayName)
+                }
+
+                // Count as a new spawned mob, exactly as if it was received as spawned by a regular burrow, so that achievements and mob tracking work.
+                // This will give an error in chat if we pass a string that matches no mob name in the tracker handler code.
+                Tracker.trackMobOnSpawnAndSave(displayName, fromCocoon = true)
+            }
+
+            if (rare != null) announceCocoon(rare, wasShared)
+            ChatSettings.HiddenMessage.COCOON !in ChatSettings.hideMessages
+        }
+
+        Register.onTick {
+            val world = mc.level
+            val player = mc.player
+            val inHub = World.isInHub()
+
+            if (player == null || world == null || !inHub) {
+                unconfirmed.clear()
+                tracked.clear()
+                pendingOwnSpawns.clear()
+                ownStandUuids.clear()
+                unresolvedOwnStandUuids.clear()
+                latestRareSpawn = null
+                defeated.clear()
+                warned.clear()
+                mobHpOverlay.clearLines()
+                noShurikenOverlay.clearLines()
+                return@onTick
+            }
+
+            val unconfirmedIterator = unconfirmed.int2ObjectEntrySet().fastIterator()
+            val now = System.nanoTime()
+
+            while (unconfirmedIterator.hasNext()) {
+                val entry = unconfirmedIterator.next()
+                val id = entry.intKey
+                val data = entry.value
+                val entity = data.entity
+                val spawnTime = data.spawnTimeNs
+
+                if (!entity.isValidEntityInHub()) {
+                    unconfirmedIterator.remove()
+                    continue
+                }
+
+                val name = entity.customName?.formattedString()
+                if (inHub && name != null && (hasMythoMobTypeChar(name) || isKingHitPhase(name))) {
+                    tracked[id] = TrackedMob(entity, spawnTime, data.loadPos, now, name)
+                    unconfirmedIterator.remove()
+                } else if (now - spawnTime > NAME_CHECK_TIMEOUT_NS &&
+                    !awaitingSphinxName(data, name, now)
+                ) {
+                    unconfirmedIterator.remove()
+                }
+            }
+
+            matchOwnSpawns(now)
             val overlayLines = mutableListOf<OverlayTextLine>()
 
-            val iterator = tracked.iterator()
-            while (iterator.hasNext()) {
-                val (id, armorStand) = iterator.next()
+            var closestStarlessMob: ArmorStand? = null
+            var closestDistanceSq = Double.MAX_VALUE
+            val trackedIterator = tracked.int2ObjectEntrySet().fastIterator()
 
-                if (!armorStand.isAlive || armorStand.world != world) {
-                    iterator.remove()
+            while (trackedIterator.hasNext()) {
+                val entry = trackedIterator.next()
+                val id = entry.intKey
+                val mob = entry.value
+                val armorStand = mob.entity
+
+                if (!armorStand.isValidEntityInHub()) {
+                    trackedIterator.remove()
+                    warned.remove(id)
                     defeated.remove(id)
                     continue
                 }
 
-                checkCocoon(armorStand)
-
-                val line = checkDianaMob(armorStand, id)
-                if (line != null) {
-                    overlayLines.add(line)
+                val name = armorStand.customName?.formattedString()
+                if (name == null) {
+                    trackedIterator.remove()
+                    warned.remove(id)
+                    defeated.remove(id)
+                    continue
                 }
+
+                val hasMythoType = hasMythoMobTypeChar(name)
+                val kingHitsMatch = findKingHits(name)
+
+                if (!hasMythoType && kingHitsMatch == null) {
+                    trackedIterator.remove()
+                    warned.remove(id)
+                    defeated.remove(id)
+                    continue
+                }
+
+                mob.name = name
+                val health = HealthCache(name)
+
+                checkDianaMob(armorStand, name, id, hasMythoType, kingHitsMatch, health)?.let { line ->
+                    overlayLines.add(line)
+                    LootshareDisplay.overlayStatus(armorStand)?.let {
+                        overlayLines.add(OverlayTextLine(it, centered = true))
+                    }
+                }
+
+                val result = checkStarlessMob(
+                    armorStand,
+                    name,
+                    id,
+                    player,
+                    closestStarlessMob,
+                    closestDistanceSq,
+                    health
+                )
+                closestStarlessMob = result.first
+                closestDistanceSq = result.second
             }
+
             mobHpOverlay.setLines(overlayLines)
+
+            if (closestStarlessMob != null) {
+                noShurikenOverlay.setLines(listOf(
+                    OverlayTextLine("§c§lNO SHURIKEN!"),
+                ))
+            } else {
+                noShurikenOverlay.clearLines()
+            }
         }
     }
 
     @SboEvent
+    fun onWorldChange(event: WorldChangeEvent) {
+        pendingOwnSpawns.clear()
+        ownStandUuids.clear()
+        unresolvedOwnStandUuids.clear()
+        latestRareSpawn = null
+    }
+
+    // A Sphinx health stand can appear or gain its combat name after the question.
+    private fun awaitingSphinxName(stand: UnconfirmedMob, name: String?, now: Long): Boolean =
+        (name == null || RareMob.fromName(name) == RareMob.SPHINX) && pendingOwnSpawns.any {
+            it.type == RareMob.SPHINX && it.canMatch(stand.spawnTimeNs, now, now) && it.distanceTo(stand.loadPos) <= OWN_SPAWN_DISTANCE
+        }
+
+    private fun OwnSpawn.matches(mob: TrackedMob, type: RareMob?, now: Long): Boolean =
+        this.type == type && canMatch(mob.loadTimeNs, mob.confirmedAtNs, now) &&
+            distanceTo(mob.loadPos) <= OWN_SPAWN_DISTANCE
+
+    private fun matchOwnSpawns(now: Long) {
+        val iterator = pendingOwnSpawns.iterator()
+        while (iterator.hasNext()) {
+            val spawn = iterator.next()
+            for (mob in tracked.values) {
+                val stand = mob.entity
+                if (stand.uuid in ownStandUuids || stand.id in defeated || !stand.isValidEntityInHub() ||
+                    !spawn.matches(mob, RareMob.fromName(mob.name), now)
+                ) continue
+
+                mob.suppressSpawnAlert = true
+                spawn.observeCandidate(stand.uuid, spawn.distanceTo(mob.loadPos), mob.loadTimeNs, now)
+            }
+            val standUuid = spawn.findMatch(now, ownStandUuids)
+            if (standUuid != null) {
+                spawn.standUuid = standUuid
+                ownStandUuids.add(standUuid)
+                unresolvedOwnStandUuids.remove(standUuid)
+                iterator.remove()
+                WaypointManager.onRareMobOwnershipConfirmed(spawn.type, standUuid)
+            } else if (now - spawn.timeNs > spawn.matchWindowNs) {
+                rememberUnresolvedCandidates(spawn)
+                iterator.remove()
+            }
+        }
+    }
+
+    private fun rememberUnresolvedCandidates(spawn: OwnSpawn) {
+        spawn.candidateUuids.filterTo(unresolvedOwnStandUuids) { it !in ownStandUuids }
+    }
+
+    internal enum class RareMobOwnership { OWN, POSSIBLY_OWN, OTHER }
+
+    /** A missing result means the stand has yet to be tracked or has already unloaded. */
+    internal fun rareMobOwnership(stand: ArmorStand, type: RareMob, now: Long): RareMobOwnership? {
+        if (stand.level() !== mc.level) return null
+        if (stand.uuid in ownStandUuids) return RareMobOwnership.OWN
+        val mob = tracked[stand.id]?.takeIf { it.entity === stand }
+        if (stand.uuid in unresolvedOwnStandUuids || pendingOwnSpawns.any {
+                stand.uuid in it.candidateUuids || mob != null && it.matches(mob, type, now)
+            }
+        ) return RareMobOwnership.POSSIBLY_OWN
+        if (mob == null) return null
+        return RareMobOwnership.OTHER
+    }
+
+    internal enum class RareMobScanStatus { OWN, WAITING, POSSIBLY_OWN, OTHER }
+
+    internal fun rareMobScanStatus(stand: ArmorStand, type: RareMob, now: Long): RareMobScanStatus {
+        if (stand.level() !== mc.level) return RareMobScanStatus.OTHER
+        if (stand.uuid in ownStandUuids) return RareMobScanStatus.OWN
+        val mob = tracked[stand.id]?.takeIf { it.entity === stand } ?: return RareMobScanStatus.OTHER
+        if (pendingOwnSpawns.any { it.shouldHoldScan(now) && it.matches(mob, type, now) }) return RareMobScanStatus.WAITING
+        return if (mob.suppressSpawnAlert) RareMobScanStatus.POSSIBLY_OWN else RareMobScanStatus.OTHER
+    }
+
+    internal fun confirmRareMobShare(type: RareMob, pos: SboVec, fromParty: Boolean) {
+        val spawn = latestRareSpawn?.takeIf { it.type == type } ?: return
+        spawn.share?.confirm(pos, fromParty, PartyFinderManager.partyChatSession)
+    }
+
+    @SboEvent
     fun onEntityLoad(event: EntityLoadEvent) {
-        if (event.entity is ArmorStandEntity) {
-            tracked[event.entity.id] = event.entity
+        val entity = event.entity as? ArmorStand ?: return
+        val id = entity.id
+
+        // Remove on spawn, in case a newly-spawned mob has the same id as a previously-despawned mob. IDs are only guaranteed unique in the sense that two loaded entities can not have the same ID - a newly spawned one can get a previously despawned entity's ID.
+        unconfirmed.remove(id)
+        tracked.remove(id)
+        warned.remove(id)
+        defeated.remove(id)
+
+        // Missing rare mobs spawned directly after warping to Hub is an acceptable trade-off compared to pointlessly tracking unconfirmed mobs in every other island and risking memory leaks.
+        if (World.isInHub()) {
+            unconfirmed[id] = UnconfirmedMob(entity, System.nanoTime(), entity.position())
         }
     }
 
     @SboEvent
     fun onEntityUnload(event: EntityUnloadEvent) {
-        if (event.entity is ArmorStandEntity) {
-            tracked.remove(event.entity.id)
-            defeated.remove(event.entity.id)
-        }
-    }
-
-    private fun extractHealth(name: String): Double? {
-        val regex = """([0-9]+(?:\.[0-9]+)?[MK]?)§f/""".toRegex()
-        val match = regex.find(name) ?: return null
-        val value = match.groupValues[1]
-        return when {
-            value.endsWith("M") -> value.dropLast(1).toDoubleOrNull()?.times(1_000_000)
-            value.endsWith("K") -> value.dropLast(1).toDoubleOrNull()?.times(1_000)
-            else -> value.toDoubleOrNull()
-        }
-    }
-
-    private fun checkDianaMob(entity: ArmorStandEntity, id: Int) : OverlayTextLine? {
-        val name = entity.customName?.formattedString() ?: entity.name.formattedString()
-        if (name.isEmpty() || name == "Armor Stand") return null
-        if (name.contains("§2✿", ignoreCase = true)) {
-            val health = extractHealth(name)
-            if (health != null && health <= 0 && id !in defeated) {
-                defeated.add(id)
-                SBOEvent.emit(DianaMobDeathEvent(name, entity))
-            }
-            return OverlayTextLine(name)
-        }
-        return null
-    }
-
-    private fun checkCocoon(entity: ArmorStandEntity): Boolean {
-        val cocoonTexture = "eyJ0aW1lc3RhbXAiOjE1ODMxMjMyODkwNTMsInByb2ZpbGVJZCI6IjkxZjA0ZmU5MGYzNjQzYjU4ZjIwZTMzNzVmODZkMzllIiwicHJvZmlsZU5hbWUiOiJTdG9ybVN0b3JteSIsInNpZ25hdHVyZVJlcXVpcmVkIjp0cnVlLCJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHA6Ly90ZXh0dXJlcy5taW5lY3JhZnQubmV0L3RleHR1cmUvNGNlYjBlZDhmYzIyNzJiM2QzZDgyMDY3NmQ1MmEzOGU3YjJlOGRhOGM2ODdhMjMzZTBkYWJhYTE2YzBlOTZkZiJ9fX0="
-        if(World.getWorld() != "Hub") return false
-        val anyRecentDeath = listOf(lastInqDeath, lastKingDeath, lastSphinxDeath, lastMantiDeath)
-            .any { getSecondsPassed(it) < 5 }
-
-        if (!anyRecentDeath) return false
-        val head: ItemStack = entity.getEquippedStack(EquipmentSlot.HEAD)
-        if (!head.isEmpty && head.item.toString() == "minecraft:player_head"){
-            val profile: ProfileComponent? = head.get(DataComponentTypes.PROFILE)
-            val textures : Property? = profile?.properties?.get("textures")?.first()
-            val texture = textures?.value
-            if (texture.equals(cocoonTexture) && lastCocoon + 10000 < System.currentTimeMillis()){
-                lastCocoon = System.currentTimeMillis()
-                if (Diana.announceCocoon){
-                    sleep(200) {
-                        Chat.command("pc Cocoon!")
-                    }
-                }
-                if (Diana.cocoonTitle){
-                    showTitle("§r§6§l<§b§l§kO§6§l> §b§lCOCOON! §6§l<§b§l§kO§6§l>", null, 10, 40, 10)
-                    playCustomSound(Customization.inqSound[0], Customization.inqVolume)
-                }
-                return true
+        val stand = event.entity as? ArmorStand ?: return
+        val id = stand.id
+        val trackedStand = tracked.remove(id)
+        val pendingStand = unconfirmed.remove(id)
+        if ((trackedStand?.entity === stand || pendingStand?.entity === stand) && id !in defeated &&
+            World.isInHub() && mc.player != null && stand.level() === mc.level) {
+            val name = stand.customName?.formattedString()
+            if (name != null && hasMythoMobTypeChar(name) && !isKingHitPhase(name) && parseHealthFromName(name) == 0.0) {
+                emitDeath(stand, name)
             }
         }
-        return false
+        warned.remove(id)
+        defeated.remove(id)
     }
 
-    fun onRareSpawn(mob: String) {
-        if (Diana.shareRareMob) {
-            val mobType: Diana.ShareList = when (mob) {
-                "Minos Inquisitor" -> Diana.ShareList.INQ
-                "King Minos" -> Diana.ShareList.KING
-                "Sphinx" -> Diana.ShareList.SPHINX
-                "Manticore" -> Diana.ShareList.MANTICORE
-                else -> return
-            }
-            if (mobType !in Diana.ShareMobs) return
-            val playerPos = Player.getLastPosition()
-            Chat.command("pc x: ${playerPos.x.roundToInt()}, y: ${playerPos.y.roundToInt() - 1}, z: ${playerPos.z.roundToInt()} | $mob")
+    private fun emitDeath(stand: ArmorStand, name: String) {
+        if (!defeated.add(stand.id)) return
+        if (latestRareSpawn?.standUuid == stand.uuid) latestRareSpawn = null
+        warned.remove(stand.id)
+        SBOEvent.emit(DianaMobDeathEvent(name, stand))
+    }
+
+    private fun hasMythoMobTypeChar(name: String): Boolean = name.contains("§2$MYTHO_MOB_TYPE_CHAR") || name.contains("§2✿")
+
+    private fun checkDianaMob(
+        entity: ArmorStand,
+        name: String,
+        id: Int,
+        hasMythoType: Boolean,
+        kingHitsMatch: MatchResult?,
+        health: HealthCache
+    ): OverlayTextLine? {
+        if (name.isEmpty()) return null
+
+        kingHitsMatch?.groupValues?.getOrNull(1)?.toIntOrNull()?.let {
+            return OverlayTextLine("§6King Minos §7- §5$it Hits", centered = true)
         }
 
-        Diana.announceKilltext.firstOrNull()?.let { killText ->
-            if (killText.isNotBlank()) {
-                sleep(5000) {
-                    Chat.command("pc " + Diana.announceKilltext[0])
-                }
-            }
+        if (!hasMythoType) return null
+
+        val parsedHealth = health.get()
+
+        if (parsedHealth != null) {
+            maybeTriggerHealthAlert(name, id, parsedHealth)
+
+            if (parsedHealth <= 0.0) emitDeath(entity, name)
+        }
+
+        return OverlayTextLine(name, centered = true)
+    }
+
+    private fun checkStarlessMob(
+        entity: ArmorStand,
+        name: String,
+        id: Int,
+        player: Player,
+        currentClosest: ArmorStand?,
+        currentDistanceSq: Double,
+        health: HealthCache
+    ): Pair<ArmorStand?, Double> {
+        if (id in defeated) return currentClosest to currentDistanceSq
+        val mobType = RareMob.fromName(name) ?: return currentClosest to currentDistanceSq
+
+        val shouldCheck = mobType in RareMobs.NoShurikenMobs
+
+        if (!shouldCheck) return currentClosest to currentDistanceSq
+        if (parseStarFromName(name)) return currentClosest to currentDistanceSq
+
+        val parsedHealth = health.get()
+        if (parsedHealth != null && parsedHealth <= 0.0) return currentClosest to currentDistanceSq
+
+        val distSq = player.distanceToSqr(entity)
+        return if (distSq < currentDistanceSq) {
+            entity to distSq
+        } else {
+            currentClosest to currentDistanceSq
         }
     }
+
+    private fun announceCocoon(mob: RareMob, wasShared: Boolean) {
+        val mobName = mob.display
+        if (RareMobs.announceCocoon && wasShared) {
+            // The cocoon party message only gets sent if share rare mob was on for the mob, mob was on the list of mobs to share, and the coordinates of the rare mob was sent before. The cocoon title and custom sound still play, so the cocooner knows they cocooned a rare mob eitherway. This avoids unnecessary communication for cocooning a rare mob that was explicitly opt-out'ed from being shared by the user.
+            Chat.pc("[SBO] Cocooned a $mobName!")
+        }
+
+        if (RareMobs.cocoonTitle) {
+            showTitle("§r§6§l<§b§l§kO§6§l> §b§lCOCOON! §6§l<§b§l§kO§6§l>", "§b$mobName", 10, 40, 10)
+        }
+
+        // Play the custom sound if the user set one, not conditioned on the title or party announcement.
+        playCustomSound(DataManager.soundSettingsData.cocoonSound, volume = DataManager.soundSettingsData.cocoonVolume)
+    }
+
+    private fun maybeTriggerHealthAlert(name: String, id: Int, health: Double) {
+        if (id in defeated || id in warned) return
+        if (!shouldAlertForMob(name)) return
+        val hpThreshold = if (RareMobs.hpAlert > 0.0) RareMobs.hpAlert * 1_000_000 else 0.0
+        val soundHpThreshold = if (RareMobs.soundHpAlert > 0.0) RareMobs.soundHpAlert * 1_000_000 else 0.0
+
+        if (health <= soundHpThreshold && soundHpThreshold > 0.0) {
+            when (RareMob.fromName(name)) {
+                RareMob.INQ -> playCustomSound(DataManager.soundSettingsData.lowInqHpSound, DataManager.soundSettingsData.lowInqHpVolume)
+                RareMob.KING ->  playCustomSound(DataManager.soundSettingsData.lowKingHpSound, DataManager.soundSettingsData.lowKingHpVolume)
+                RareMob.SPHINX -> playCustomSound(DataManager.soundSettingsData.lowSphinxHpSound, DataManager.soundSettingsData.lowSphinxHpVolume)
+                RareMob.MANTICORE -> playCustomSound(DataManager.soundSettingsData.lowMantiHpSound, DataManager.soundSettingsData.lowMantiHpVolume)
+                else -> {}
+            }
+
+            warned.add(id)
+        }
+
+        if (health <= hpThreshold && hpThreshold > 0.0) {
+            showTitle("§cHP LOW!", null, 10, 40, 10)
+            warned.add(id)
+        }
+    }
+
+    fun onRareSpawn(mob: String, fromCocoon: Boolean) {
+        val mobType: RareMob = when (mob) {
+            RareMob.INQ.display -> RareMob.INQ
+            RareMob.KING.display -> RareMob.KING
+            RareMob.SPHINX.display -> RareMob.SPHINX
+            RareMob.MANTICORE.display -> RareMob.MANTICORE
+            else -> null
+        } ?: return
+
+        val mobDisplayName = WaypointManager.notifyRareMob("", mobType, true, true)
+
+        val playerPos = SboPlayer.getLastPosition()
+        val now = System.nanoTime()
+        val digPos = if (fromCocoon) null else DianaEvents.takeRecentSpadeClick(now)
+        val spawn = OwnSpawn(mobType, digPos ?: playerPos, now, fromCocoon)
+        latestRareSpawn = spawn
+        pendingOwnSpawns.add(spawn)
+        val groundedPos = WaypointManager.floorToGround(playerPos)
+
+        val waypoint = WaypointManager.addRareMobWaypoint(
+            player = SboPlayer.getName().orEmpty(),
+            pos = groundedPos,
+            mobType = mobType,
+            mobDisplayName = mobDisplayName,
+            isOwnSpawn = true,
+            showOwner = false
+        )
+
+        if (mobType == RareMob.SPHINX && waypoint != null) {
+            // Keep the spawn waypoint through the question phase, when there may be no health stand.
+            waypoint.preventStaleRareMobRemoval = true
+        }
+
+        if (RareMobs.shareRareMob) {
+            if (mobType !in RareMobs.ShareMobs) return
+
+            val x = groundedPos.x.roundToInt()
+            val y = groundedPos.y.roundToInt()
+            val z = groundedPos.z.roundToInt()
+            val sentPos = SboVec(x.toDouble(), y.toDouble(), z.toDouble())
+            val message = "[SBO] x: $x, y: $y, z: $z | $mob"
+            val level = mc.level
+            val sendIf = { latestRareSpawn === spawn && mc.level === level }
+            val retry = RetryTag.retries(message)
+            if (RareMobs.shareRareMobInPublicChat) {
+                Chat.allChat(message, sendIf, retry) { spawn.share = RareMobShare(sentPos, partySession = null) }
+            } else {
+                val partySession = PartyFinderManager.partyChatSession
+                Chat.pc(message, sendIf, retry) { spawn.share = RareMobShare(sentPos, partySession) }
+            }
+        }
+
+        when (mob) {
+            RareMob.INQ.display -> announceSpawn(RareMobs.announceInqText, "inq")
+            RareMob.SPHINX.display -> announceSpawn(RareMobs.announceSphinxText, "sphinx")
+            RareMob.MANTICORE.display -> announceSpawn(RareMobs.announceMantiText, "manti")
+            RareMob.KING.display -> announceSpawn(RareMobs.announceKingText, "king")
+        }
+    }
+
+    // All lines go out as one message, empty means off
+    private fun announceSpawn(lines: Array<String>, mob: String) {
+        val text = TextUtil.joinLines(lines)
+        if (text.isEmpty()) return
+        val message = DropMessages.getSpawnMessage(text, mob)
+        sleep(ANNOUNCE_DELAY_MS) { Chat.pc(message) }
+    }
+
+    /**
+     * Returns confirmed rare Diana mob nametag armor stands regardless of waypoint receive settings.
+     */
+    internal fun getTrackedRareMobs(): List<Pair<ArmorStand, RareMob>> =
+        tracked.values.mapNotNull { trackedMob ->
+            val mob = RareMob.fromName(trackedMob.name) ?: return@mapNotNull null
+            trackedMob.entity to mob
+        }
+
+    internal fun getKnownDianaMobEntityIds(): IntOpenHashSet =
+        IntOpenHashSet(tracked.size + unconfirmed.size).apply {
+            addAll(tracked.keys)
+            addAll(unconfirmed.keys)
+        }
 }

@@ -1,0 +1,92 @@
+package net.sbo.mod.diana.guesses
+
+import net.sbo.mod.utils.math.SboVec
+import net.sbo.mod.utils.waypoint.WaypointManager
+
+class GuessEntry(private val guesses: MutableList<SboVec>) {
+    private var currentIndex = 0
+
+    fun getCurrent(): SboVec = guesses[currentIndex]
+
+    operator fun contains(vec: SboVec): Boolean = vec in guesses
+
+    fun getRemaining(): List<SboVec> = guesses.subList(currentIndex + 1, guesses.size)
+
+    fun getVisibleChain(): List<SboVec> =
+        guesses.subList(currentIndex, guesses.size)
+
+    fun isEquivalentTo(other: GuessEntry): Boolean = guesses.subList(currentIndex, guesses.size) == other.guesses.subList(other.currentIndex, other.guesses.size)
+
+    fun removeSubGuess(pos: SboVec) {
+        val index = guesses.indexOfFirst {
+            it.roundLocationToBlock() == pos.roundLocationToBlock()
+        }
+
+        if (index == -1 || index <= currentIndex) {
+            return
+        }
+
+        guesses.removeAt(index)
+        WaypointManager.removeArrowSubGuess(pos)
+    }
+
+    fun pruneSubGuesses(isValid: (SboVec) -> Boolean) {
+        val remaining = guesses.listIterator(currentIndex + 1)
+        while (remaining.hasNext()) {
+            val pos = remaining.next()
+            if (!isValid(pos)) {
+                remaining.remove()
+                WaypointManager.removeArrowSubGuess(pos)
+            }
+        }
+    }
+
+    /**
+     * Keeps only one of the guesses that are left.
+     * @param pos The block the burrow is on.
+     */
+    fun keepOnly(pos: SboVec) {
+        removeAllWaypoints()
+        val left = guesses.subList(currentIndex, guesses.size)
+        left.clear()
+        left.add(pos)
+        WaypointManager.addArrowGuess(pos)
+    }
+
+    fun removeAllWaypoints() {
+        WaypointManager.removeWaypointAt(getCurrent(), "arrow")
+
+        getRemaining().forEach {
+            WaypointManager.removeWaypointAt(it, "subGuess")
+        }
+    }
+
+    fun moveToNext(): Boolean {
+        val current = getCurrent()
+        val currentWaypoint = WaypointManager.getWaypointAt(current, "arrow")
+
+        if (currentWaypoint != null) {
+            if (currentWaypoint.userInteractedWith) {
+                // If the user interacted with the waypoint, we queue it to be removed when we get the "You dug out a Griffin Burrow!" chat message (dug 2 times).
+                ArrowGuessBurrow.queueRemoval(currentWaypoint) { currentWaypoint.timesDug != 1 }
+            } else {
+                // Otherwise, we directly remove it (most likely a waypoint that was in a wrong position, so moveToNext was called before player can do any interaction, since this is checked every tick)
+                WaypointManager.removeWaypoint(currentWaypoint)
+            }
+        }
+
+        val nextIndex = currentIndex + 1
+
+        if (nextIndex in guesses.indices) {
+            val next = guesses[nextIndex]
+            currentIndex = nextIndex
+
+            WaypointManager.removeArrowSubGuess(next)
+            WaypointManager.addArrowGuess(next)
+
+            return true
+        }
+
+        return false
+    }
+}

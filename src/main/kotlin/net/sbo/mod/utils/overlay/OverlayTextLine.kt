@@ -1,34 +1,109 @@
 package net.sbo.mod.utils.overlay
 
-import net.minecraft.client.gui.DrawContext
-import net.minecraft.client.font.TextRenderer
+import net.minecraft.ChatFormatting
+import net.minecraft.client.gui.Font
+import net.minecraft.client.gui.GuiGraphicsExtractor
+import net.minecraft.locale.Language
+import net.minecraft.network.chat.Component
+import net.minecraft.util.FormattedCharSequence
+import net.minecraft.world.item.ItemStack
+import net.sbo.mod.SBO.mc
+import net.sbo.mod.utils.render.FontMetrics
+import java.util.function.BooleanSupplier
 
-import java.awt.Color
-
+/**
+ * A line of an [Overlay]. In front of the text it can draw an item [icon]: [ICON_SMALL] fits the text line, a bigger
+ * one like [ICON_LARGE] makes the line taller.
+ * Item icons cost more to draw than text, so only use them on a few lines.
+ */
 class OverlayTextLine(
     var text: String,
-    var shadow: Boolean = true,
-    var linebreak: Boolean = true
+    private var shadow: Boolean = true,
+    var linebreak: Boolean = true,
+    var centered: Boolean = false,
+    var icon: ItemStack? = null,
+    private var iconSize: Int = ICON_SMALL
 ) {
-    var mouseEnterAction: (() -> Unit)? = null
-    var mouseLeaveAction: (() -> Unit)? = null
-    var hoverAction: ((drawContext: DrawContext, textRenderer: TextRenderer) -> Unit)? = null
-    var clickAction: (() -> Unit)? = null
-    var isHovered: Boolean = false
+    private var orderedText: FormattedCharSequence? = null
+    private var orderedTextSource: String? = null
+    private var orderedTextLanguage: Language? = null
+    private var obfuscated = false
+    private var preparedText: PreparedOverlayText? = null
+
+    private var mouseEnterAction: (() -> Unit)? = null
+    private var mouseLeaveAction: (() -> Unit)? = null
+    private var hoverAction: ((drawContext: GuiGraphicsExtractor, textRenderer: Font) -> Unit)? = null
+    private var clickAction: (() -> Unit)? = null
+    private var isHovered: Boolean = false
     var x: Int = 0
     var y: Int = 0
-    private var width: Int = 0
-    private var height: Int = 0
-    var renderDebugBox: Boolean = false
-    private var condition: () -> Boolean = { true }
 
-    fun setCondition(condition: () -> Boolean): OverlayTextLine {
+    private var cachedTextWidth: Int = -1
+    private var measuredFontGeneration = -1
+
+    private val textWidth: Int
+        get() {
+            val currentText = text
+            if (currentText.isEmpty()) return 0
+
+            val cachedWidth = cachedTextWidth
+            val generation = FontMetrics.generation
+            val language = Language.getInstance()
+            if (cachedWidth != -1 && generation == measuredFontGeneration &&
+                currentText == orderedTextSource && language === orderedTextLanguage
+            ) {
+                return cachedWidth
+            }
+
+            val width = mc.font.width(getOrderedText(currentText, language))
+            cachedTextWidth = width
+            measuredFontGeneration = generation
+            return width
+        }
+
+    private val prefixWidth: Int
+        get() = if (icon != null) iconSize + GAP else 0
+
+    /** The width of the icon and text together. */
+    val width: Int
+        get() = prefixWidth + textWidth
+
+    /** The height of the line including the 1px gap below it. */
+    val height: Int
+        get() = maxOf(mc.font.lineHeight, if (icon != null) iconSize else 0) + 1
+
+    private var condition: BooleanSupplier? = null
+    private var cachedCondition = true
+
+    private fun getOrderedText(currentText: String, language: Language): FormattedCharSequence {
+        val cachedOrderedText = orderedText
+
+        if (cachedOrderedText != null && currentText == orderedTextSource && language === orderedTextLanguage) {
+            return cachedOrderedText
+        }
+
+        val computed = Component.nullToEmpty(currentText).visualOrderText
+
+        orderedText = computed
+        orderedTextSource = currentText
+        orderedTextLanguage = language
+        obfuscated = currentText.contains(ChatFormatting.OBFUSCATED.toString(), ignoreCase = true)
+        cachedTextWidth = -1
+        preparedText = null
+
+        return computed
+    }
+
+    fun setCondition(condition: BooleanSupplier): OverlayTextLine {
         this.condition = condition
         return this
     }
 
-    fun checkCondition(): Boolean {
-        return condition()
+    fun checkCondition(): Boolean = cachedCondition
+
+    fun updateCondition() {
+        val condition = condition ?: return
+        cachedCondition = condition.asBoolean
     }
 
     /**
@@ -55,7 +130,7 @@ class OverlayTextLine(
      * so it should be lightweight to avoid performance issues.
      * @param action The action to execute when the mouse hovers over the text line.
      */
-    fun onHover(action: (drawContext: DrawContext, textRenderer: TextRenderer) -> Unit): OverlayTextLine {
+    fun onHover(action: (drawContext: GuiGraphicsExtractor, textRenderer: Font) -> Unit): OverlayTextLine {
         hoverAction = action
         return this
     }
@@ -77,31 +152,31 @@ class OverlayTextLine(
         mouseLeaveAction?.invoke()
     }
 
-    private fun hover(drawContext: DrawContext, textRenderer: TextRenderer) {
+    private fun hover(drawContext: GuiGraphicsExtractor, textRenderer: Font) {
         if (isHovered) hoverAction?.invoke(drawContext, textRenderer)
     }
 
-    fun lineClicked(mouseX: Double, mouseY: Double, x: Float, y: Float, textRenderer: TextRenderer, scale: Float) {
+    fun lineClicked(mouseX: Double, mouseY: Double, x: Float, y: Float, scale: Float) {
         if (text.isEmpty() || clickAction == null) return
-        if (isMouseOver(mouseX, mouseY, x, y, textRenderer, scale)) {
+        if (isMouseOver(mouseX, mouseY, x, y, scale)) {
             clickAction?.invoke()
         }
     }
 
-    private fun isMouseOver(mouseX: Double, mouseY: Double, x: Float, y: Float, textRenderer: TextRenderer, scale: Float): Boolean {
-        val textWidth = textRenderer.getWidth(text) * scale
-        val textHeight = (textRenderer.fontHeight + 1) * scale - 1
+    private fun isMouseOver(mouseX: Double, mouseY: Double, x: Float, y: Float, scale: Float): Boolean {
+        val lineWidth = width * scale
+        val lineHeight = height * scale - 1
 
-        return mouseX >= x && mouseX <= x + textWidth && mouseY >= y && mouseY <= y + textHeight
+        return mouseX >= x && mouseX <= x + lineWidth && mouseY >= y && mouseY <= y + lineHeight
     }
 
-    fun updateMouseInteraction(mouseX: Double, mouseY: Double, x: Float, y: Float, textRenderer: TextRenderer, scale: Float, drawContext: DrawContext) {
+    fun updateMouseInteraction(mouseX: Double, mouseY: Double, x: Float, y: Float, textRenderer: Font, scale: Float, drawContext: GuiGraphicsExtractor) {
         if (text.isEmpty()) return
         if (mouseEnterAction == null && mouseLeaveAction == null && hoverAction == null) {
             return
         }
         val wasHovered = isHovered
-        val isNowHovered = isMouseOver(mouseX, mouseY, x, y, textRenderer, scale)
+        val isNowHovered = isMouseOver(mouseX, mouseY, x, y, scale)
         isHovered = isNowHovered
 
         if (isNowHovered && !wasHovered) {
@@ -115,18 +190,56 @@ class OverlayTextLine(
         }
     }
 
-    fun draw(drawContext: DrawContext, x: Int, y: Int, textRenderer: TextRenderer) {
-        if (text.isEmpty()) return
+    fun draw(drawContext: GuiGraphicsExtractor, x: Int, y: Int, textRenderer: Font) =
+        draw(drawContext, x, y, textRenderer, null)
+
+    internal fun draw(drawContext: GuiGraphicsExtractor, x: Int, y: Int, textRenderer: Font, textBatch: OverlayTextBatch?) {
+        if (text.isEmpty() && icon == null) return
 
         this.x = x
         this.y = y
-        this.width = textRenderer.getWidth(text)
-        this.height = textRenderer.fontHeight
+        val lineHeight = height
 
-        if (renderDebugBox) {
-            drawContext.fill(x, y, x + width, y + height + 1, Color(128, 128, 128, 130).rgb)
+        // Everything is centered vertically in the line, which is taller than the text with a large icon
+        var currentX = x
+        icon?.let { stack ->
+            textBatch?.flush()
+            drawIcon(drawContext, stack, currentX, y + (lineHeight - 1 - iconSize) / 2)
+            currentX += iconSize + GAP
         }
+        if (text.isNotEmpty()) {
+            val ordered = getOrderedText(text, Language.getInstance())
+            val textY = y + (lineHeight - 1 - textRenderer.lineHeight) / 2
+            if (textBatch == null || obfuscated) {
+                textBatch?.flush()
+                drawContext.text(textRenderer, ordered, currentX, textY, -1, shadow)
+            } else {
+                val generation = FontMetrics.generation
+                var prepared = preparedText
+                if (prepared == null || prepared.font !== textRenderer || prepared.fontGeneration != generation ||
+                    prepared.x != currentX || prepared.y != textY || prepared.shadow != shadow
+                ) {
+                    prepared = PreparedOverlayText(textRenderer, generation, ordered, currentX, textY, shadow)
+                    preparedText = prepared
+                }
+                textBatch.add(prepared)
+            }
+        }
+    }
 
-        drawContext.drawText(textRenderer, text, x, y, -1, shadow)
+    // Items are 16px, scaled down to the icon size
+    private fun drawIcon(drawContext: GuiGraphicsExtractor, stack: ItemStack, x: Int, y: Int) {
+        val scale = iconSize / 16f
+        drawContext.pose().pushMatrix()
+        drawContext.pose().translate(x.toFloat(), y.toFloat())
+        drawContext.pose().scale(scale, scale)
+        drawContext.item(stack, 0, 0)
+        drawContext.pose().popMatrix()
+    }
+
+    companion object {
+        const val ICON_SMALL = 8
+        const val ICON_LARGE = 16
+        private const val GAP = 2
     }
 }

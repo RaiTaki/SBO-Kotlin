@@ -1,80 +1,98 @@
 package net.sbo.mod.utils.render
 
-import net.fabricmc.fabric.api.client.rendering.v1.*
-import net.minecraft.client.font.TextRenderer
-import net.minecraft.client.render.*
-import net.minecraft.util.math.RotationAxis
-import net.minecraft.util.math.Vec3d
-import net.sbo.mod.SBOKotlin.mc
-import net.sbo.mod.utils.waypoint.WaypointManager
-import net.sbo.mod.mixin.accessor.BeaconBlockEntityRendererInvoker
-import net.sbo.mod.settings.categories.Customization
+import com.mojang.blaze3d.vertex.PoseStack
+import com.mojang.math.Axis
+//#if MC < 26.3
+import net.fabricmc.fabric.api.client.rendering.v1.SubmitRenderPhases
+//#endif
+import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderContext
+import net.minecraft.client.Camera
+import net.minecraft.client.gui.Font
+import net.minecraft.client.renderer.blockentity.BeaconRenderer
+//#if MC < 26.3
+import net.minecraft.client.renderer.feature.TextFeatureRenderer
+//#endif
+import net.minecraft.network.chat.Component
+import net.minecraft.util.ARGB
+import net.minecraft.util.FormattedCharSequence
+import net.minecraft.world.phys.Vec3
+import net.minecraft.world.phys.shapes.Shapes
+import net.sbo.mod.SBO.mc
 import net.sbo.mod.utils.math.SboVec
-import java.awt.Color
+//#if MC < 26.3
+import org.joml.Matrix4f
+//#endif
 import kotlin.math.max
+import kotlin.math.sqrt
+import net.sbo.mod.settings.categories.Burrows
 
-object WaypointRenderer : WorldRenderEvents.AfterTranslucent {
-    override fun afterTranslucent(context: WorldRenderContext) {
-        WaypointManager.renderAllWaypoints(context)
-    }
-}
+object RenderUtils3D {
+    private const val OPEN_FACE_MIN_ALPHA = 0.8f
+    private const val BLOCK_OUTLINE_WIDTH = 2.5f
 
-object RenderUtil {
     fun renderWaypoint(
-        context: WorldRenderContext,
-        text: String,
+        context: LevelRenderContext,
+        renderText: Boolean,
+        textWidth: Int,
+        visualOrderText: FormattedCharSequence,
+        secondaryTextWidth: Int,
+        secondaryVisualOrderText: FormattedCharSequence?,
         pos: SboVec,
-        colorComponents: FloatArray,
-        hexColor: Int,
+        rgb: Int,
+        textAlpha: Float,
         alpha: Float,
-        throughWalls: Boolean,
         drawLine: Boolean,
         lineWidth: Float,
-        renderBeam: Boolean
+        renderBeam: Boolean,
+        openFaces: List<List<Vec3>>?
     ) {
-        drawFilledBox(
-            context,
-            pos,
-            1.0,
-            1.0,
-            1.0,
-            colorComponents,
-            alpha,
-            throughWalls
-        )
+        val waypointColor = ARGB.color(alpha.coerceIn(0f, 1f), rgb)
+        if (openFaces != null) {
+            drawOpenFaces(context, pos, openFaces, rgb, alpha)
+        } else {
+            drawFilledBox(context, pos, waypointColor)
+        }
 
         if (drawLine) {
             drawLineFromCursor(
                 context,
                 pos,
-                colorComponents,
-                lineWidth,
-                throughWalls,
-                alpha
+                waypointColor,
+                lineWidth
             )
         }
 
         if (renderBeam) {
-            renderBeaconBeam(
-                context,
-                pos,
-                1,
-                colorComponents
-            )
-
+            renderBeaconBeam(context, pos, rgb)
         }
 
-        if (text.isNotEmpty() && text != "§7") {
+        if (renderText) {
+            val textColor = ARGB.color(textAlpha.coerceIn(0f, 1f), rgb)
             drawString(
                 context,
                 pos,
-                1.5,
-                text,
-                hexColor,
-                Customization.waypointTextShadow,
-                Customization.waypointTextScale/100.0,
-                throughWalls
+                if (Burrows.lookAlike) 1.0 else 1.5,
+                0.0,
+                textWidth,
+                visualOrderText,
+                textColor,
+                Burrows.waypointTextShadow,
+                if (Burrows.lookAlike) 1.5 * Burrows.waypointTextScale / 12.0 else Burrows.waypointTextScale / 100.0
             )
+
+            if (secondaryVisualOrderText != null) {
+                drawString(
+                    context,
+                    pos,
+                    if (Burrows.lookAlike) 1.0 else 11.5,
+                    if (Burrows.lookAlike) 10.0 else 0.0,
+                    secondaryTextWidth,
+                    secondaryVisualOrderText,
+                    textColor,
+                    Burrows.waypointTextShadow,
+                    if (Burrows.lookAlike) 1.7 * Burrows.waypointTextScale / 12.0 else Burrows.waypointTextScale / 100.0
+                )
+            }
         }
     }
 
@@ -82,207 +100,424 @@ object RenderUtil {
      * Draws a filled box at the specified world coordinates.
      * @param context The world render context.
      * @param pos The position in the world where the box should be drawn.
-     * @param width The width of the box.
-     * @param height The height of the box.
-     * @param depth The depth of the box.
-     * @param colorComponents The RGB color components as a FloatArray (0.0 to 1.0).
-     * @param alpha The alpha value for transparency (0.0 to 1.0).
-     * @param throughWalls Whether the box should be drawn through walls.
+     * @param color The packed ARGB color of the box.
      */
-    fun drawFilledBox(
-        context: WorldRenderContext,
+    private fun drawFilledBox(
+        context: LevelRenderContext,
         pos: SboVec,
-        width: Double,
-        height: Double,
-        depth: Double,
-        colorComponents: FloatArray,
-        alpha: Float,
-        throughWalls: Boolean
+        color: Int
     ) {
-        val matrices = context.matrixStack()
-        val cameraPos = context.camera().pos
+        if (ARGB.alpha(color) == 0) return
 
-        matrices!!.push()
-        matrices.translate(pos.x + 0.5 - cameraPos.x, pos.y - cameraPos.y, pos.z + 0.5 - cameraPos.z)
+        val blockPos = pos.toBlockPos()
+        val camera = context.getCamera().position()
+        context.pushPop {
+            translate(blockPos.x - camera.x, blockPos.y - camera.y, blockPos.z - camera.z)
+            context.submitNodeCollector().submitCustomGeometry(this, SboRenderLayers.QUADS_THROUGH_WALLS) { pose, consumer ->
+                fun vertex(x: Float, y: Float, z: Float) {
+                    consumer.addVertex(pose, x, y, z).setColor(color)
+                }
 
-        val consumers = context.consumers()!!
+                // Emit both faces perpendicular to each axis. The fill layer draws both sides.
+                for (side in 0..1) {
+                    val s = side.toFloat()
+                    vertex(s, 0f, 0f)
+                    vertex(s, 1f, 0f)
+                    vertex(s, 1f, 1f)
+                    vertex(s, 0f, 1f)
 
-        val renderLayer = if (throughWalls) SboRenderLayers.FILLED_BOX_THROUGH_WALLS else SboRenderLayers.FILLED_BOX
-        val buffer = consumers.getBuffer(renderLayer)
+                    vertex(0f, s, 0f)
+                    vertex(0f, s, 1f)
+                    vertex(1f, s, 1f)
+                    vertex(1f, s, 0f)
 
-        val minX = -width / 2.0
-        val minZ = -depth / 2.0
-        val maxX = width / 2.0
-        val maxZ = depth / 2.0
+                    vertex(0f, 0f, s)
+                    vertex(1f, 0f, s)
+                    vertex(1f, 1f, s)
+                    vertex(0f, 1f, s)
+                }
+            }
+        }
+    }
 
-        val minY = 0.0
-        val maxY = height
+    /**
+     * Draws the outline of the block at the specified world coordinates and fills only the given parts of its faces.
+     * @param context The world render context.
+     * @param pos The position in the world of the block.
+     * @param openFaces The parts to fill, each one the corners of a convex shape.
+     * @param rgb The RGB color.
+     * @param alpha The alpha value for transparency (0.0 to 1.0), raised so small parts stay easy to see.
+     */
+    private fun drawOpenFaces(
+        context: LevelRenderContext,
+        pos: SboVec,
+        openFaces: List<List<Vec3>>,
+        rgb: Int,
+        alpha: Float,
+    ) {
+        val blockPos = pos.toBlockPos()
+        val camera = context.getCamera().position()
+        val outlineColor = ARGB.opaque(rgb)
+        context.pushPop {
+            translate(blockPos.x - camera.x, blockPos.y - camera.y, blockPos.z - camera.z)
+            context.submitNodeCollector().submitCustomGeometry(this, SboRenderLayers.LINES_THROUGH_WALLS) { pose, consumer ->
+                Shapes.block().forAllEdges { x1, y1, z1, x2, y2, z2 ->
+                    val nx = (x2 - x1).toFloat()
+                    val ny = (y2 - y1).toFloat()
+                    val nz = (z2 - z1).toFloat()
+                    consumer.addVertex(pose, x1.toFloat(), y1.toFloat(), z1.toFloat())
+                        .setNormal(pose, nx, ny, nz)
+                        .setColor(outlineColor)
+                        .setLineWidth(BLOCK_OUTLINE_WIDTH)
+                    consumer.addVertex(pose, x2.toFloat(), y2.toFloat(), z2.toFloat())
+                        .setNormal(pose, nx, ny, nz)
+                        .setColor(outlineColor)
+                        .setLineWidth(BLOCK_OUTLINE_WIDTH)
+                }
+            }
+        }
 
-        VertexRendering.drawFilledBox(
-            matrices, buffer,
-            minX, minY, minZ,
-            maxX, maxY, maxZ,
-            colorComponents[0], colorComponents[1], colorComponents[2], alpha
-        )
+        if (openFaces.isEmpty()) return
+        val fillColor = ARGB.color(alpha.coerceIn(OPEN_FACE_MIN_ALPHA, 1f), rgb)
+        context.submitNodeCollector().submitCustomGeometry(context.poseStack(), SboRenderLayers.QUADS_THROUGH_WALLS) { pose, consumer ->
+            fun vertex(point: Vec3) {
+                consumer.addVertex(
+                    pose,
+                    (point.x - camera.x).toFloat(),
+                    (point.y - camera.y).toFloat(),
+                    (point.z - camera.z).toFloat()
+                ).setColor(fillColor)
+            }
 
-        matrices.pop()
+            for (part in openFaces) {
+                // Emit a fan of quads, repeating the last vertex for a trailing triangle.
+                for (i in 1 until part.size - 1 step 2) {
+                    vertex(part[0])
+                    vertex(part[i])
+                    vertex(part[i + 1])
+                    vertex(part[minOf(i + 2, part.size - 1)])
+                }
+            }
+        }
     }
 
     /**
      * Draws a string in the 3D world that always faces the player.
-     * @param context The matrix stack for transformations.
+     * @param context The render context used for transformations.
      * @param pos The position in the world where the text should be drawn.
-     * @param text The text to draw.
+     * @param worldYOffset The vertical offset of the text in world space.
+     * @param screenYOffset The vertical offset of the text in screen space, used when [Burrows.lookAlike] is enabled.
+     * @param textWidth The width of the text in pixels, used to center it horizontally.
+     * @param visualOrderText The text in visual order for rendering.
      * @param color The color of the text in ARGB format.
      * @param shadow Whether to draw the text with a shadow.
      * @param scale The scale of the text.
      */
-    fun drawString(
-        context: WorldRenderContext,
+    private fun drawString(
+        context: LevelRenderContext,
         pos: SboVec,
-        yOffset: Double,
-        text: String,
+        worldYOffset: Double,
+        screenYOffset: Double,
+        textWidth: Int,
+        visualOrderText: FormattedCharSequence,
         color: Int,
         shadow: Boolean,
-        scale: Double,
-        throughWalls: Boolean
+        scale: Double
     ) {
-        val matrices = context.matrixStack()
-        val camera = context.camera()
-        val cameraPos = camera.pos
-        val cameraYaw = camera.yaw
-        val cameraPitch = camera.pitch
-        val textRenderer = mc.textRenderer
+        context.pushPop {
+            val camera = context.getCamera()
+            val cameraPos = camera.position()
+            val cameraYaw = camera.yRot()
+            val cameraPitch = camera.xRot()
 
-        matrices!!.push()
+            val textWorldPos = Vec3(pos.x + 0.5, pos.y + 0.5, pos.z + 0.5)
+            val distance = cameraPos.distanceTo(textWorldPos)
 
-        val textWorldPos = Vec3d(pos.x + 0.5, pos.y + 0.5, pos.z + 0.5)
-        val distance = cameraPos.distanceTo(textWorldPos)
-        val dynamicScale = max(distance, 2.5) * scale
+            val player = mc.player!!
+            val eyeHeight = player.getEyeHeight(player.pose)
 
-        matrices.translate(pos.x + 0.5 - cameraPos.x, pos.y + yOffset + - cameraPos.y, pos.z + 0.5 - cameraPos.z)
+            val x = pos.x + 0.5
+            val y = pos.y + worldYOffset
+            val z = pos.z + 0.5
 
-        matrices.multiply(RotationAxis.POSITIVE_Y.rotationDegrees(-cameraYaw))
-        matrices.multiply(RotationAxis.POSITIVE_X.rotationDegrees(cameraPitch))
+            val dX = x - cameraPos.x
+            val dY = y - (cameraPos.y + eyeHeight)
+            val dZ = z - cameraPos.z
 
-        matrices.scale(-dynamicScale.toFloat(), -dynamicScale.toFloat(), dynamicScale.toFloat())
+            val distToPlayer = sqrt(dX * dX + dY * dY + dZ * dZ).coerceAtLeast(5.0)
+            val distRender = distToPlayer.coerceAtMost(50.0)
+            val maxTextDistance = (mc.options.renderDistance().get() * 16.0 - 4.0).coerceAtLeast(5.0)
+            val textPos = Vec3(pos.x + 0.5, pos.y + 1.5, pos.z + 0.5)
+            val textOffset = textPos.subtract(cameraPos)
+            val textDistance = textOffset.length()
+            val effectiveDistance = minOf(distance, maxTextDistance)
 
-        val textWidth = textRenderer.getWidth(text)
-        val xOffset = -textWidth / 2f
+            val dynamicScale = if (Burrows.lookAlike) {
+                distRender * scale * 0.05
+            } else {
+                max(effectiveDistance, 2.5) * scale
+            }
 
-        val consumers = context.consumers()!!
+            val renderPos = if (Burrows.lookAlike) {
+                val compression = distRender / distToPlayer
 
-        val layerType = if (throughWalls) TextRenderer.TextLayerType.SEE_THROUGH else TextRenderer.TextLayerType.NORMAL
+                Vec3(
+                    cameraPos.x + dX * compression,
+                    cameraPos.y + eyeHeight + (y + 20.0 * distToPlayer / 300.0 - (cameraPos.y + eyeHeight)) * compression,
+                    cameraPos.z + dZ * compression
+                )
+            } else {
+                if (textDistance > maxTextDistance) {
+                    cameraPos.add(textOffset.scale(maxTextDistance / textDistance))
+                } else {
+                    textPos
+                }
+            }
 
-        textRenderer.draw(
-            text,
-            xOffset,
-            0f,
-            color,
-            shadow,
-            matrices.peek().positionMatrix,
-            consumers,
-            layerType,
-            0,
-            0xF000F0
-        )
+            translate(renderPos.x - cameraPos.x, renderPos.y - cameraPos.y, renderPos.z - cameraPos.z)
 
-        matrices.pop()
+            mulPose(Axis.YP.rotationDegrees(-cameraYaw))
+            mulPose(Axis.XP.rotationDegrees(cameraPitch))
+
+            if (Burrows.lookAlike) translate(0.0, -screenYOffset * dynamicScale, 0.0)
+
+            scale(-dynamicScale.toFloat(), -dynamicScale.toFloat(), dynamicScale.toFloat())
+
+            val xOffset = -textWidth / 2f
+            val yOffset = 0f
+
+            submitText(context, xOffset, yOffset, visualOrderText, color, shadow)
+        }
     }
 
     /**
-     * Renders a beacon beam at the given location.
+     * Draws a camera-facing label like a vanilla name tag.
+     * It keeps the vanilla name tag size up close and grows with distance so it stays readable.
      * @param context The world render context.
-     * @param pos The position in the world where the beacon beam should be rendered.
-     * @param colorComponents The RGB color components as a FloatArray (0.0 to
+     * @param pos The exact world position of the label's bottom edge, usually an interpolated entity position.
+     * @param text The text to draw, colors and styles come from the component.
+     * @param linesUp How many text lines above [pos] the label is drawn, so it can stack on top of an existing name tag.
+     * @param displayMode Controls depth testing. Defaults to rendering through walls.
      */
-    fun renderBeaconBeam( // todo: add through walls option
-        context: WorldRenderContext,
-        pos: SboVec,
-        yOffset: Int,
-        colorComponents: FloatArray,
+    fun drawLabel(
+        context: LevelRenderContext,
+        pos: Vec3,
+        text: Component,
+        linesUp: Int = 0,
+        displayMode: Font.DisplayMode = Font.DisplayMode.SEE_THROUGH,
     ) {
-        val matrices = context.matrixStack()!!
-        val cameraPos = context.camera().pos
-        val world = context.world()
+        context.pushPop {
+            val camera = context.getCamera()
+            val cameraPos = camera.position()
+            val growth = (cameraPos.distanceTo(pos) / LABEL_VANILLA_SIZE_DISTANCE).coerceIn(1.0, LABEL_MAX_GROWTH)
+            val labelScale = (VANILLA_NAME_TAG_SCALE * growth).toFloat()
 
-        matrices.push()
-        matrices.translate(pos.x - cameraPos.x, pos.y - cameraPos.y, pos.z - cameraPos.z)
+            // Variable names must match the 26.3 replacements in build.gradle
+            val cameraYaw = camera.yRot()
+            val cameraPitch = camera.xRot()
 
-        val consumers = context.consumers()!!
-        val partialTicks = context.tickCounter().getTickProgress(true)
-        val worldAge = world.time
+            translate(pos.x - cameraPos.x, pos.y - cameraPos.y, pos.z - cameraPos.z)
+            mulPose(Axis.YP.rotationDegrees(-cameraYaw))
+            mulPose(Axis.XP.rotationDegrees(cameraPitch))
+            scale(-labelScale, -labelScale, labelScale)
 
-        val beamHeight = context.world().height
-        val beamColor = floatArrayOf(colorComponents[0], colorComponents[1], colorComponents[2], 1.0f)
+            val visualOrderText = text.visualOrderText
+            val yOffset = -(mc.font.lineHeight * (linesUp + 1) + linesUp).toFloat()
+            submitText(context, -mc.font.width(visualOrderText) / 2f, yOffset, visualOrderText, -1, true, displayMode)
+        }
+    }
 
+    /** Lines are cut this far in front of the camera, a bit past the near plane (0.05). See [drawLine]. */
+    private const val LINE_NEAR_PLANE = 0.1
+    /** How far in front of the camera the line from the crosshair starts, see [drawLineFromCursor]. */
+    private const val CURSOR_LINE_START_DISTANCE = 32.0
+    private const val VANILLA_NAME_TAG_SCALE = 0.025
+    private const val LABEL_VANILLA_SIZE_DISTANCE = 16.0
+    private const val LABEL_MAX_GROWTH = 5.0
 
-        BeaconBlockEntityRendererInvoker.renderBeam(
-            matrices,
-            consumers,
-            partialTicks,
-            1.0f,
-            worldAge,
-            yOffset,
-            beamHeight,
-            Color(beamColor[0], beamColor[1], beamColor[2]).rgb
+    /**
+     * Submits already transformed text with the current pose of [context]'s pose stack.
+     */
+    private fun submitText(
+        context: LevelRenderContext,
+        xOffset: Float,
+        yOffset: Float,
+        visualOrderText: FormattedCharSequence,
+        color: Int,
+        shadow: Boolean,
+        displayMode: Font.DisplayMode = Font.DisplayMode.SEE_THROUGH,
+    ) {
+        // An outline would override SEE_THROUGH with a depth-tested render layer.
+        val outlineColor = 0
+        val backgroundColor = 0
+
+        val packedLightCoords = mc.entityRenderDispatcher.getPackedLightCoords(mc.player!!, mc.deltaTracker.getGameTimeDeltaPartialTick(true))
+
+        //#if MC > 26.2
+        //$$ context.submitNodeCollector().submitText(context.poseStack(), xOffset, yOffset, visualOrderText, shadow, displayMode, packedLightCoords, color, backgroundColor, outlineColor)
+        //#else
+        // On 26.2, defer until after terrain as a workaround for https://mojira.dev/MC-298659.
+        // Adapted from https://github.com/hannibal002/SkyHanni/pull/6458
+        context.submitNodeCollector().submitCustom(
+            SubmitRenderPhases.AFTER_TERRAIN,
+            TextFeatureRenderer.Submit(
+                Matrix4f(context.poseStack().last().pose()),
+                xOffset,
+                yOffset,
+                visualOrderText,
+                shadow,
+                displayMode,
+                packedLightCoords,
+                color,
+                backgroundColor,
+                outlineColor,
+            ),
         )
-
-        matrices.pop()
+        //#endif
     }
 
     /**
      * Draws a line from the player's eyes to a target point in the world.
      * @param context The world render context.
      * @param target The target position in the world.
-     * @param color The RGB color of the line as a FloatArray (0.0 to 1.0).
+     * @param color The packed ARGB color of the line.
      * @param lineWidth The width of the line.
-     * @param throughWalls Whether the line should be drawn through walls.
-     * @param alpha The alpha value for transparency (0.0 to 1.0).
      */
-    fun drawLineFromCursor(
-        context: WorldRenderContext,
+    private fun drawLineFromCursor(
+        context: LevelRenderContext,
         target: SboVec,
-        color: FloatArray,
-        lineWidth: Float,
-        throughWalls: Boolean,
-        alpha: Float = 0.5f
+        color: Int,
+        lineWidth: Float
     ) {
-        val camera = context.camera()
-        val cameraPos = camera.pos
-        val matrices = context.matrixStack()!!
+        val camera = context.getCamera()
 
-        matrices.push()
-        matrices.translate(-cameraPos.x, -cameraPos.y, -cameraPos.z)
+        // Any point straight ahead lands on the crosshair and gives the same line on screen. A far one makes a line to
+        // a target behind the player reach the screen edge: from 1 block ahead it passes so close to the camera that
+        // [drawLine] cuts it off in the middle of the screen.
+        val startPos = camera.position()
+            .add(Vec3.directionFromRotation(camera.xRot(), camera.yRot()).scale(CURSOR_LINE_START_DISTANCE))
 
-        val consumers = context.consumers()!!
-        val startPos = cameraPos.add(Vec3d.fromPolar(camera.pitch, camera.yaw))
-        val endPos = target.center().toVec3d().add(0.0, 0.5, 0.0)
+        val endPos = target.center()
+            .toVec3d()
+            .add(0.0, 0.5, 0.0)
 
-        val lineDir = endPos.subtract(startPos)
-        val viewDir = startPos.subtract(cameraPos)
+        drawLine(
+            context,
+            startPos,
+            endPos,
+            color,
+            lineWidth
+        )
+    }
 
-        val sideVec = lineDir.crossProduct(viewDir).normalize()
+    /**
+     * Draws a line from a start point to a target point in the world. The part behind the camera is cut off.
+     * @param context The world render context.
+     * @param startPos The start position in the world.
+     * @param endPos The end position in the world.
+     * @param color The packed ARGB color of the line.
+     * @param lineWidth The width of the line.
+     */
+    fun drawLine(
+        context: LevelRenderContext,
+        startPos: Vec3,
+        endPos: Vec3,
+        color: Int,
+        lineWidth: Float
+    ) {
+        val camera = context.getCamera()
 
-        val upVec = sideVec.crossProduct(lineDir).normalize()
+        // Made camera relative in doubles: world coordinates as floats lose precision far from 0 0.
+        var start = startPos.subtract(camera.position())
+        var end = endPos.subtract(camera.position())
 
-        val nx = upVec.x.toFloat()
-        val ny = upVec.y.toFloat()
-        val nz = upVec.z.toFloat()
+        // The lines shader widens a line on screen from its projected end points. An end point behind the camera
+        // projects to a flipped, meaningless spot, which made the line wobble whenever its target was behind the
+        // player. Cut the line at a plane just in front of the camera, the part behind it is not visible anyway.
+        val forward = Vec3.directionFromRotation(camera.xRot(), camera.yRot())
+        val startDepth = start.dot(forward)
+        val endDepth = end.dot(forward)
+        if (startDepth < LINE_NEAR_PLANE && endDepth < LINE_NEAR_PLANE) return
+        if (startDepth < LINE_NEAR_PLANE) {
+            start = start.lerp(end, (LINE_NEAR_PLANE - startDepth) / (endDepth - startDepth))
+        } else if (endDepth < LINE_NEAR_PLANE) {
+            end = end.lerp(start, (LINE_NEAR_PLANE - endDepth) / (startDepth - endDepth))
+        }
 
-        val renderLayer = SboRenderLayers.getLines(lineWidth.toDouble(), throughWalls)
-        val buffer = consumers.getBuffer(renderLayer)
-        val matrixEntry = matrices.peek()
+        // The lines shader uses the normal as the line direction: it projects position + normal to get the direction
+        // on screen and widens the line sideways from it. Any other normal makes the line wobble with the view angle.
+        // Only its axis matters, so it points away from the camera: position + normal then never lands behind it.
+        var dir = end.subtract(start).normalize()
+        if (dir.dot(forward) < 0) dir = dir.reverse()
+        val nx = dir.x.toFloat()
+        val ny = dir.y.toFloat()
+        val nz = dir.z.toFloat()
 
-        buffer.vertex(matrixEntry, startPos.x.toFloat(), startPos.y.toFloat(), startPos.z.toFloat())
-            .normal(matrixEntry, nx, ny, nz)
-            .color(color[0], color[1], color[2], alpha)
+        context.submitNodeCollector().submitCustomGeometry(
+            context.poseStack(),
+            SboRenderLayers.LINES_THROUGH_WALLS
+        ) { pose, consumer ->
+            consumer
+                .addVertex(pose, start.x.toFloat(), start.y.toFloat(), start.z.toFloat())
+                .setNormal(pose, nx, ny, nz)
+                .setColor(color)
+                .setLineWidth(lineWidth)
 
+            consumer
+                .addVertex(pose, end.x.toFloat(), end.y.toFloat(), end.z.toFloat())
+                .setNormal(pose, nx, ny, nz)
+                .setColor(color)
+                .setLineWidth(lineWidth)
+        }
+    }
 
-        buffer.vertex(matrixEntry, endPos.x.toFloat(), endPos.y.toFloat(), endPos.z.toFloat())
-            .normal(matrixEntry, nx, ny, nz)
-            .color(color[0], color[1], color[2], alpha)
+    /**
+     * Renders a beacon beam at the given location.
+     * @param ctx The world render context.
+     * @param vec The position in the world where the beacon beam should be rendered.
+     * @param rgb The packed RGB color of the beam.
+     */
+    private fun renderBeaconBeam(
+        ctx: LevelRenderContext,
+        vec: SboVec,
+        rgb: Int
+    ) {
+        val player = mc.player ?: return
+        if (vec.center().distanceTo(player.x, player.y, player.z) < Burrows.beamDistance) return
 
-        matrices.pop()
+        val world = mc.level ?: return
+        val partialTicks = mc.deltaTracker.getGameTimeDeltaPartialTick(true)
+        val cam = ctx.getCamera().position()
+
+        ctx.pushPop {
+            translate(vec.x - cam.x, vec.y + 1.0 - cam.y, vec.z - cam.z)
+
+            BeaconRenderer.submitBeaconBeam(
+                ctx.poseStack(),
+                ctx.submitNodeCollector(),
+                BeaconRenderer.BEAM_LOCATION,
+                1.0f,
+                Math.floorMod(world.gameTime, 40)
+                    + partialTicks,
+                0,
+                320,
+                ARGB.opaque(rgb),
+                0.2f,
+                0.25f
+            )
+        }
+    }
+
+    private fun LevelRenderContext.getCamera(): Camera = gameRenderer().mainCamera()
+
+    private inline fun LevelRenderContext.pushPop(function: PoseStack.() -> Unit) {
+        val matrix = poseStack()
+        matrix.pushPop(function)
+    }
+
+    private inline fun PoseStack.pushPop(function: PoseStack.() -> Unit) {
+        this.pushPose()
+        function()
+        this.popPose()
     }
 }

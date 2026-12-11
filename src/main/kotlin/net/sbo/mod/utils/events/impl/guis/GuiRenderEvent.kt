@@ -1,8 +1,8 @@
 package net.sbo.mod.utils.events.impl.guis
 
-import net.minecraft.client.MinecraftClient
-import net.minecraft.client.gui.screen.Screen
-import net.minecraft.client.gui.DrawContext
+import net.minecraft.client.Minecraft
+import net.minecraft.client.gui.GuiGraphicsExtractor
+import net.minecraft.client.gui.screens.Screen
 
 /**
  * Event fired when a GUI is rendered.
@@ -11,13 +11,11 @@ import net.minecraft.client.gui.DrawContext
  * @param context The drawing context used for rendering.
  * @param mouseX The current X position of the mouse.
  * @param mouseY The current Y position of the mouse.
- * @param delta The partial tick time.
  */
 class GuiRenderEvent(
-    val client: MinecraftClient,
+    val client: Minecraft,
     val screen: Screen,
-    val context: DrawContext,
+    val context: GuiGraphicsExtractor,
     val mouseX: Int,
     val mouseY: Int,
-    val delta: Float
 )

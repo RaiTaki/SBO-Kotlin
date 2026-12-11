@@ -1,244 +1,233 @@
 package net.sbo.mod.utils
 
-import net.sbo.mod.SBOKotlin
-import net.sbo.mod.utils.data.SboDataObject
+import net.sbo.mod.utils.data.configs.diana.DianaItemsData
+import net.sbo.mod.utils.data.configs.diana.DianaTracker
+import net.sbo.mod.utils.data.DataManager
 import net.sbo.mod.utils.events.Register
 import net.sbo.mod.utils.events.annotations.SboEvent
 import net.sbo.mod.utils.events.impl.game.DisconnectEvent
-import java.lang.reflect.Field
-import java.util.Locale
+import java.util.concurrent.TimeUnit
+import kotlin.reflect.KMutableProperty1
+import net.sbo.mod.utils.events.annotations.SboModule
 
+/**
+ * The trackers pause after this many seconds without a tracked burrow, mob or drop, the same for everyone.
+ *
+ * Modifying this value can get you banned from the SBO API.
+ */
+internal const val AFK_TIMEOUT_SECONDS = 15L
+
+internal fun getInactivityLimitNanos(): Long = TimeUnit.SECONDS.toNanos(AFK_TIMEOUT_SECONDS)
+
+@SboModule
 object SboTimerManager {
-    internal val activeTimers = mutableListOf<SBOTimer>()
-    val timerMayor = SBOTimer(
-        name = "Mayor",
-        inactiveTimeLimit = 1.5f,
-        trackerObject = SboDataObject.dianaTrackerMayor,
-        dataFieldName = "TIME",
-        dataFieldClass = "items"
-    )
-    val timerTotal = SBOTimer(
-        name = "Total",
-        inactiveTimeLimit = 1.5f,
-        trackerObject = SboDataObject.dianaTrackerTotal,
-        dataFieldName = "TIME",
-        dataFieldClass = "items"
-    )
-    val timerSession = SBOTimer(
-        name = "Session",
-        inactiveTimeLimit = 1.5f,
-        trackerObject = SboDataObject.dianaTrackerSession,
-        dataFieldName = "TIME",
-        dataFieldClass = "items"
-    )
+    private val activeTimers = mutableSetOf<SBOTimer>()
+    // The trackers are read on every use, DataManager can swap them (alpha data)
+    internal val timerMayor = SBOTimer({ DataManager.dianaTrackerMayorData })
+    internal val timerTotal = SBOTimer({ DataManager.dianaTrackerTotalData })
+    internal val timerSession = SBOTimer({ DataManager.dianaTrackerSessionData })
+    // The CoA tracker's own playtime, so its rates start over when only the CoA tracker is reset
+    internal val timerCoaMayor = SBOTimer({ DataManager.dianaTrackerMayorData }, DianaItemsData::coaTime)
+    internal val timerCoaTotal = SBOTimer({ DataManager.dianaTrackerTotalData }, DianaItemsData::coaTime)
+    internal val timerCoaSession = SBOTimer({ DataManager.dianaTrackerSessionData }, DianaItemsData::coaTime)
 
-    fun init() {
-        Register.onTick(1) {
-            activeTimers.toList().forEach { it.tick() }
+    internal fun init() {
+        Register.onTick {
+            val iterator = activeTimers.iterator()
+            while (iterator.hasNext()) {
+                if (!iterator.next().tick()) iterator.remove()
+            }
         }
     }
 
     private fun addTimer(timer: SBOTimer) {
-        if (!activeTimers.contains(timer)) {
-            activeTimers.add(timer)
-        }
+        activeTimers.add(timer)
     }
 
     private fun removeTimer(timer: SBOTimer) {
         activeTimers.remove(timer)
     }
 
-    internal fun getTimer(name: String): SBOTimer? {
-        return SBOTimer.timerList.find { it.name.lowercase() == name.lowercase() }
-    }
-
     @SboEvent
     fun onDisconnect(event: DisconnectEvent) {
-        activeTimers.toList().forEach { it.pause() }
+        pauseAllActiveTimers()
     }
 
-    fun updateAllActivity() {
+    internal fun pauseAllActiveTimers() {
+        val iterator = activeTimers.iterator()
+        while (iterator.hasNext()) {
+            iterator.next().pauseWithoutRemoving()
+            iterator.remove()
+        }
+    }
+
+    /** Before DataManager swaps the trackers: the playtime so far goes into the old ones. */
+    internal fun beforeTrackerSwap() {
+        pauseAllActiveTimers()
+    }
+
+    /** After DataManager swapped the trackers: the timers continue from the new ones. */
+    internal fun afterTrackerSwap() {
+        SBOTimer.timerList.forEach { it.reload() }
+    }
+
+    internal fun updateAllActivity() {
         SBOTimer.timerList.forEach { it.updateActivity() }
     }
 
+    private enum class TimerState {
+        IDLE,
+        RUNNING,
+        PAUSED
+    }
+
     class SBOTimer(
-        val name: String,
-        inactiveTimeLimit: Float,
-        private val trackerObject: Any,
-        private val dataFieldName: String,
-        private val dataFieldClass: String? = null
+        private val trackerOf: () -> DianaTracker,
+        // The playtime field this timer counts
+        private val time: KMutableProperty1<DianaItemsData, Long> = DianaItemsData::TIME
     ) {
+        private val tracker: DianaTracker get() = trackerOf()
+
+        private var storedTimeMs: Long
+            get() = time.get(tracker.items)
+            set(value) = time.set(tracker.items, value)
+
         companion object {
-            val timerList = mutableListOf<SBOTimer>()
+            internal val timerList = mutableListOf<SBOTimer>()
         }
 
-        private var startTime: Long = 0
-        var elapsedTime: Long = 0
-        var running: Boolean = false
-        private var startedOnce: Boolean = false
-        private var lastActivityTime: Long = System.currentTimeMillis()
-        private val INACTIVITY_LIMIT: Long = (inactiveTimeLimit * 60 * 1000).toLong()
-        private var inactivityFlag: Boolean = false
+        private var startNanoTime: Long = 0L
+        private var elapsedNanoTime: Long = 0L
+        private var state: TimerState = TimerState.IDLE
+        private var lastActivityNanoTime: Long = System.nanoTime()
 
         init {
+            if (storedTimeMs > 0L) {
+                elapsedNanoTime = TimeUnit.MILLISECONDS.toNanos(storedTimeMs)
+            }
+
             timerList.add(this)
         }
 
-        private fun getField(obj: Any, fieldName: String): Field? {
-            return try {
-                val field = obj.javaClass.getDeclaredField(fieldName)
-                field.isAccessible = true
-                field
-            } catch (e: NoSuchFieldException) {
-                SBOKotlin.logger.warn("Field '$fieldName' not found in object of class '${obj.javaClass.name}'", e)
-                null
-            }
+        internal fun isRunning(): Boolean = state == TimerState.RUNNING
+
+        // Starts over from the stored time of the (new) tracker
+        internal fun reload() {
+            state = TimerState.IDLE
+            startNanoTime = 0L
+            elapsedNanoTime = TimeUnit.MILLISECONDS.toNanos(storedTimeMs.coerceAtLeast(0L))
         }
 
-        private fun setLongField(obj: Any, fieldName: String, value: Long) {
-            val field = getField(obj, fieldName)
-            if (field != null) {
-                field.set(obj, value)
-            } else {
-                SBOKotlin.logger.warn("Field '$fieldName' not found in object of class '${obj.javaClass.name}'")
-            }
-        }
+        private fun start() {
+            if (state == TimerState.RUNNING || elapsedNanoTime > 0L) return
 
-        private fun getLongField(obj: Any, fieldName: String): Long {
-            val field = getField(obj, fieldName)
-            if (field != null) {
-                return field.getLong(obj)
-            }
-            return 0
-        }
-
-        private fun getTargetObject(): Any? {
-            return if (dataFieldClass != null) {
-                val field = getField(trackerObject, dataFieldClass)
-                field?.get(trackerObject)
-            } else {
-                trackerObject
-            }
-        }
-
-        /**
-         * Starts the timer.
-         */
-        fun start() {
-            if (running || startedOnce) return
-
-            startTime = System.currentTimeMillis()
-            val target = getTargetObject() ?: return
-
-            val storedTime = getLongField(target, dataFieldName)
-            if (storedTime > 0) {
-                elapsedTime = storedTime
+            if (storedTimeMs > 0L) {
+                elapsedNanoTime = TimeUnit.MILLISECONDS.toNanos(storedTimeMs)
             }
 
-            running = true
-            startedOnce = true
-            updateElapsedTime()
+            startNanoTime = System.nanoTime()
+            lastActivityNanoTime = startNanoTime
+
+            state = TimerState.RUNNING
+
             startInactivityCheck()
         }
 
-        /**
-         * The method called by the TimerManager on every tick.
-         */
-        fun tick() {
-            if (!running) return
-            updateElapsedTime()
-            if (System.currentTimeMillis() - lastActivityTime > INACTIVITY_LIMIT) {
-                pause()
-                if (!inactivityFlag) {
-                    val target = getTargetObject() ?: return
-                    val currentTime = getLongField(target, dataFieldName)
-                    setLongField(target, dataFieldName, currentTime - INACTIVITY_LIMIT)
-                    inactivityFlag = true
+        internal fun tick(): Boolean {
+            if (state != TimerState.RUNNING) return false
+
+            val now = System.nanoTime()
+            val inactivityLimit = getInactivityLimitNanos()
+
+            updateElapsedTime(now)
+
+            if (now - lastActivityNanoTime > inactivityLimit) {
+                elapsedNanoTime -= inactivityLimit
+
+                if (elapsedNanoTime < 0L) {
+                    elapsedNanoTime = 0L
                 }
+
+                storedTimeMs = TimeUnit.NANOSECONDS.toMillis(elapsedNanoTime)
+
+                pauseWithoutRemoving()
+                return false
             }
+            return true
         }
 
-        /**
-         * Updates the elapsed time based on the time since the last update.
-         */
-        private fun updateElapsedTime() {
-            if (!running) return
-            val now = System.currentTimeMillis()
-            elapsedTime += now - startTime
-            startTime = now
-            val target = getTargetObject() ?: return
-            setLongField(target, dataFieldName, elapsedTime)
+        private fun updateElapsedTime(now: Long = System.nanoTime()) {
+            if (state != TimerState.RUNNING) return
+
+            elapsedNanoTime += now - startNanoTime
+            startNanoTime = now
+
+            storedTimeMs = TimeUnit.NANOSECONDS.toMillis(elapsedNanoTime)
         }
 
-        /**
-         * Pauses the timer.
-         */
-        fun pause() {
-            if (!running) return
+        internal fun pause() {
+            pauseWithoutRemoving()
+            removeTimer(this)
+        }
+
+        internal fun pauseWithoutRemoving() {
+            if (state != TimerState.RUNNING) return
+
             updateElapsedTime()
-            running = false
-            stopInactivityCheck()
+
+            state = TimerState.PAUSED
+
+            // The manager removes this timer after the current iterator step.
         }
 
-        /**
-         * Continues the timer from where it was paused.
-         */
-        fun continueTimer() {
-            if (running) return
-            if (inactivityFlag) {
-                elapsedTime -= INACTIVITY_LIMIT
-            }
-            startTime = System.currentTimeMillis()
-            running = true
+        private fun continueTimer() {
+            if (state == TimerState.RUNNING) return
+
+            startNanoTime = System.nanoTime()
+            lastActivityNanoTime = startNanoTime
+
+            state = TimerState.RUNNING
+
             startInactivityCheck()
         }
 
-        /**
-         * Resets the timer to 0.
-         */
-        fun reset() {
-            running = false
-            startedOnce = false
-            elapsedTime = 0
-            startTime = 0
-            val target = getTargetObject() ?: return
-            setLongField(target, dataFieldName, 0)
+        internal fun reset() {
+            state = TimerState.IDLE
+
+            elapsedNanoTime = 0L
+            startNanoTime = 0L
+            lastActivityNanoTime = System.nanoTime()
+
+            storedTimeMs = 0L
+
             stopInactivityCheck()
         }
 
-        /**
-         * Returns the elapsed time in hours.
-         */
-        fun getHourTime(): Double {
-            val target = getTargetObject() ?: return 0.0
-            val millisecondTime = getLongField(target, dataFieldName)
-            val formattedString = String.format(Locale.US, "%.6f", millisecondTime / 3600000.0)
-            return formattedString.toDouble()
+        private fun getElapsedNanos(): Long {
+            return if (state == TimerState.RUNNING) {
+                elapsedNanoTime + (System.nanoTime() - startNanoTime)
+            } else {
+                elapsedNanoTime
+            }
         }
 
-        /**
-         * Updates the last activity time to the current time.
-         */
-        fun updateActivity() {
-            this.start()
-            this.continueTimer()
-            lastActivityTime = System.currentTimeMillis()
+        internal fun getHourTime(): Double = getElapsedNanos() / TimeUnit.HOURS.toNanos(1L).toDouble()
+
+        internal fun getElapsedMillis(): Long = TimeUnit.NANOSECONDS.toMillis(getElapsedNanos())
+
+        internal fun updateActivity() {
+            start()
+            continueTimer()
+
+            lastActivityNanoTime = System.nanoTime()
         }
 
-        /**
-         * Starts the inactivity check by adding this timer to the central manager.
-         */
         private fun startInactivityCheck() {
             addTimer(this)
-            inactivityFlag = false
         }
 
-        /**
-         * Stops the inactivity check by removing this timer from the central manager.
-         */
         private fun stopInactivityCheck() {
             removeTimer(this)
-            inactivityFlag = false
         }
     }
 }

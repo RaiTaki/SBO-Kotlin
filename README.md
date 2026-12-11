@@ -10,57 +10,35 @@
 
 ## What it does
 
-[SBO] SkyblockOverhaul is a feature‐rich Hypixel Skyblock for Minecraft fabric-1.21.5 designed primarily for the Diana event.
+[SBO] SkyblockOverhaul is a Hypixel SkyBlock mod for Minecraft Fabric, made mainly for the Diana event. It also has the SBO Party Finder, a profile viewer, trackers and QOL features. It runs on Minecraft 26.2 and 26.3.
 
 ---
 
-#### Diana Features
-This mod is heavily focused on the Diana event, providing numerous tools to help you with it.
+## Table of Contents
 
-* **Diana Burrow Guessing**: Precise Diana Guess.
-* **Diana Burrow Detection**: Automatically detects and highlights Diana burrows.
-* **Diana Warp**: Allowy you to instantly warp to the location you guessed.
-  * **Customizable Warp Locations**: (Crypt, DA, Wizard, Castle, Stonks)
-  * **Don't Warp If Burrow Close**: Prevents accidental warps if you are within 60 blocks of a burrow.
-  * **Warp Delay**: Configurable delay before you are able to warp mainly used to make the guess more precise.
-* **Diana Trackers**: Adds multiple on-screen overlays to keep track of your progress. You can move these overlays with the `/sboguis` command.
-  * **Mob Tracker**: Tracks your Diana mob kills.
-  * **Loot Tracker**: Tracks your Diana loot.
-  * **Inquis Loot**: Tracks your inquis loot.
-  * **Stats Tracker**: Tracks your Diana stats (Since inq, Since chim, etc).
-  * **Magic Find Tracker**: Tracks your highest magic find for sticks/chims.
-* **Loot Announcers**: Get notified about your rare drops.
-  * **Chat Announcer**: Announces rare drops like relics in your chat.
-  * **Screen Announcer**: Displays a large message on your screen when you get a rare drop like Chimera or a Daedalus Stick.
-  * **Party Announcer**: Shares your rare drops in party chat.
-* **Custom Chim Message**: Customize the message you get when you obtain a Chimera.
-
----
-
-#### Customization
-The mod offers a wide range of options to personalize your experience.
-
-* **Waypoint Customization**: Change the colors for different types of Waypoints (Guess, Mob, Treasure, and Start) and adjust the scale and shadow of the waypoint text.
-* **Custom Sounds**: Set custom sounds for important events like finding a burrow or a rare drop (Chimera, Relic, Daedalus Stick). You can open the sound folder directly from the settings to add your own `.ogg` files. You can also adjust the volume for each sound.
-* **Waypoint Lines**: Add lines connecting you to waypoints for guesses, burrows, and Inquisitors, with a customizable line width.
-
----
-#### General & QOL Features
-* **GUI Overlays**: Adds overlays for specific gameplay information.
-  * **Bobber Overlay**: Tracks the number of bobbers near you.
-  * **Legion Overlay**: Tracks nearby players for the Legion buff.
-  * **Pickup Log Overlay**: Displays a log of items you pick up, similar to other mods like SBA or SH.
-* **Waypoint Management**:
-  * **Hide Own Waypoints**: Hides waypoints that you have created yourself.
-  * **Waypoints From Chat**: Automatically creates waypoints from coordinates shared in chat.
-* **Party Features**:
-  * **Party Commands**: A suite of useful party commands like `!warp`, `!allinvite`, and `!transfer`.
-  * **Diana Party Commands**: Use commands like `!chim` or `!inq` to share your stats with your party.
-* **Party Finder**:
-  * **Auto-Invite**: Automatically invites players who meet your party requirements.
-  * **Auto-Requeue**: Automatically requeues your party after a member leaves.
-* **Message Hiders**: Reduce chat clutter by hiding messages from Diana events, AutoPet, Implosion, and Sacks.
-* **Phoenix Announcer**: Get an on-screen announcement when you drop a Phoenix pet.
+- [Installation](#installation)
+- [Features](#features)
+  - [Diana Burrows](#diana-burrows)
+  - [Waypoints](#waypoints)
+  - [Diana Warp](#diana-warp)
+  - [Diana Trackers](#diana-trackers)
+  - [Loot Announcers](#loot-announcers)
+  - [Rare Mob Features](#rare-mob-features)
+  - [Diana Guide](#diana-guide)
+  - [Party Finder](#party-finder)
+  - [Profile Viewer](#profile-viewer)
+  - [Cloud Sync](#cloud-sync)
+  - [SBO Customizer](#sbo-customizer)
+  - [General QOL Features](#general-qol-features)
+  - [Chunk Cache](#chunk-cache)
+  - [Custom Sounds](#custom-sounds)
+  - [Themes](#themes)
+- [Commands](#commands)
+  - [SBO Commands](#sbo-commands)
+  - [Party Commands](#party-commands)
+- [Keybinds](#keybinds)
+- [Configuration](#configuration)
+- [Support](#support)
 
 ---
 
@@ -68,30 +46,284 @@ The mod offers a wide range of options to personalize your experience.
 
 ### Prerequisites
 
-Before you begin, you need to have a few things installed:
+* **Fabric API**: [Download from Modrinth](https://modrinth.com/mod/fabric-api)
+* **Fabric Language Kotlin**: SBO is written in Kotlin. [Download from Modrinth](https://modrinth.com/mod/fabric-language-kotlin)
+* **Mod Menu** (optional): shows SBO in the mod list. [Download from Modrinth](https://modrinth.com/mod/modmenu)
 
-* **Fabric API**: This is a dependency for most Fabric mods, including SkyblockOverhaul. [Download it from Modrinth](https://modrinth.com/mod/fabric-api)
-* **Fabric Language Kotlin**: This mod is written in Kotlin, so you need this library as well. [Download it from Modrinth](https://modrinth.com/mod/fabric-language-kotlin)
-* **Mod Menu**: needed so sbo settings show up in mod page ingame. [Download it from Modrinth](https://modrinth.com/mod/modmenu)
+GuiLib, HM API and Render Chest are bundled with the SBO jar.
 
-### Step-by-Step Installation Guide
+### Step-by-Step Installation
 
-**1. Install Dependencies**
-* Download the **Fabric API** and **Fabric Language Kotlin** `.jar` files from their respective Modrinth pages.
-* Make sure to download the versions that match your Minecraft version (`1.21.5`).
+1. **Install Dependencies**
+   - Download **Fabric API** and **Fabric Language Kotlin** for your Minecraft version
+   - Place the `.jar` files in your `mods` folder
 
-**2. Install SkyblockOverhaul**
+2. **Install SkyblockOverhaul**
+   - Download from [Modrinth](https://modrinth.com/mod/skyblock-overhaul) or the [Releases](https://github.com/SkyblockOverhaul/SBO/releases)
 
-* Now you can download the SkyblockOverhaul mod itself.
-* Go to the mod's download page [Skyblock Overhaul on Modrinth](https://modrinth.com/mod/skyblock-overhaul) and download the `.jar` file for the correct Minecraft version.
-* Or get it from the [release section](https://github.com/SkyblockOverhaul/SBO-Kotlin/releases) of this repository.
+3. **Launch the Game**
+   - Open SBO with `/sbo`
 
-**3. Launch the Game**
+---
 
-* Once you have all the necessary `.jar` files installed.
-* You can launch ur instance and are ready to go!
+## Features
 
-The mod should now be installed and ready to use!
+### Diana Burrows
+
+| Feature | Description |
+|---------|-------------|
+| **Spade Guess** | Guesses the burrow from the spade ability. Needs Dripping Lava Particles and `/particlequality` set to Extreme for the best accuracy |
+| **Curve Spade Guess** (WIP) | Guesses the exact block from the curve of the spade trail |
+| **Arrow Guess** | Guesses the next burrow from the arrow direction after digging one |
+| **Close Burrow Detection** | Detects nearby burrows from their particles while you hold a spade and marks them as Start, Mob or Treasure |
+| **Avoid Dead Mob Hitbox** | While a dead mob still takes your clicks, only the parts of the burrow you can hit past it are highlighted |
+| **Sub Guesses** | Shows the other possible arrow guess spots in gray until the guess advances |
+| **Chain End Title** | Tells you to use your spade when a chain ends and no guess or burrow is close |
+| **Failure Title** | Tells you to use your spade when the arrow guess fails |
+| **Chain Ends** | Gives the last burrow of a chain its own color and shows the chain step (like 3/10) |
+| **Ongoing Chains Display** | Shows how many chains are running, up to 7 at a time |
+| **Spade Guess Optimizer** (WIP) | After a chain, shows the best place near your last burrow to use your spade again. Look For Max Chains shows places across the hub until you have 7 chains |
+| **Mute Bugged Spade Sounds** | Stops the bugged music some spades play |
+
+### Waypoints
+
+| Feature | Description |
+|---------|-------------|
+| **Guess & Burrow Line** | Draws a line to the closest guess or burrow |
+| **Rare Mob Line** | Draws a line to rare mob waypoints |
+| **Optimal Order Lines** | Draws lines between burrows in the order to do them |
+| **Beacon Beam** | Beacon beams for waypoints, hidden when you are close |
+| **Colors** | Own colors for closest guess, other guesses, sub guesses, start, mob and treasure burrows, rare mobs and other waypoints |
+| **Waypoint Look** | Dynamic or fixed opacity, text opacity, scale and shadow, times dug and a distance cutoff. Look Alike copies the SkyHanni look |
+| **Waypoints From Chat** | Creates waypoints from coordinates in chat (`x: 20, y: 60, z: 80`) |
+| **Hide Own Waypoints** | Hides waypoints from coordinates or rare mobs you sent yourself |
+
+### Diana Warp
+
+| Feature | Description |
+|---------|-------------|
+| **Add Warps** | Choose extra warps: Wizard, DA (Dark Auction), Castle, Stonks |
+| **Group Nearby Burrows** | The guess line and warp key prefer burrows close together over a single one that is only a little nearer |
+| **Chain Ends Last** | Leaves the last burrow of a chain for after the burrows near it |
+| **Don't Warp If Close** | No warp if you are within 60 blocks of the target |
+| **Warp Block Difference** | Extra blocks a warp has to save before it is used |
+| **Ignore Y Level** | Ignores the Y level for the Castle and Wizard warps |
+| **Bad Warp Distance** | Prefers good warps over close but slow ones like Crypt |
+| **Warp Title** | Shows a title or subtitle when a warp is available |
+
+### Diana Trackers
+
+All trackers move with `/sboguis`.
+
+| Feature | Description |
+|---------|-------------|
+| **Loot Tracker** | Diana loot with prices and profit, also the playtime |
+| **Mob Tracker** | Diana mob kills |
+| **Stats Tracker** | Stats like Mobs since Inquisitor and Inquisitors since Chimera |
+| **Magic Find Tracker** | Your highest Magic Find for sticks and chimeras |
+| **CoA Tracker** | Crown of Avarice tracker, with a session and an event part |
+| **Sorting** | Sort the loot, mob and stats lines, also from the sort badge in the inventory |
+| **Line Options** | Hide unobtained items, combine LS loot, hide LS stats |
+| **Look** | New box look with font, background, opacity and outline options, or the legacy text look (`/sbolegacylook`) |
+| **Prices** | Bazaar & AH, NPC for some items, or NPC only (Ironman). Instasell or sell offer for bazaar items |
+| **Past Events** | View the trackers of past Diana events with `/sboevents` |
+| **AFK Pause** | The trackers pause after 15 seconds without a tracked burrow, mob or drop |
+| **Assume All LS** | Assumes loot share on all Kings, Inquisitors and Manticores |
+
+### Loot Announcers
+
+| Feature | Description |
+|---------|-------------|
+| **Rare Drop Announcer** | Announces relics, shelmets, plushies and remedies in chat |
+| **Hilt of Revelations Message** | A drop message for the Hilt, since Hypixel sends none |
+| **Loot Screen Announcer** | Big on-screen message for Chimera, Stick and Relic |
+| **Crown Of Greed Title** | A title when you drop a Crown of Greed |
+| **Loot Party Announcer** | Shares Chimera, Wool, Stinger and Brain Food drops in party chat |
+| **Stats Message** | Chat message like "Took 120 Mobs to get a Minos Inquisitor!" |
+| **Custom Drop Messages** | Own messages for Chimera, Manti-core, Fateful Stinger, Brain Food, Looting 7 and Shimmering Wool, with placeholders like `{since}` |
+| **Medal Clips** | Saves a Medal clip on the drops you pick, test with `/sbotestmedalclip` |
+
+### Rare Mob Features
+
+| Feature | Description |
+|---------|-------------|
+| **Share Rare-Mob** | Sends rare mob coordinates to party or public chat, per mob |
+| **Receive Rare-Mob** | Creates waypoints when someone shares a rare mob, per mob |
+| **Scan World for Rare-Mob** | Creates waypoints for rare mobs in loaded chunks |
+| **Highlight Rare Mobs** | Glow on King, Manticore, Sphinx and Inquisitor, with a color per mob |
+| **Lootshare Display** | Shows above rare mobs whether you hit them enough to lootshare |
+| **Lootshare Message** | Party message once you dealt enough damage to lootshare |
+| **Lootshare Party Overlay** | Lists who in your party sent the lootshare message |
+| **HP Alerts** | Title and sound when a rare mob drops below a set HP |
+| **No Shuriken Overlay** | Shows when a rare mob has no shuriken applied |
+| **Mythos Mob Infos** | HP and your lootshare status of mythological mobs near you |
+| **Spawn Messages** | Messages on Inquisitor, Manticore, King and Sphinx spawn, and on cocoon |
+| **Kill Time Message** | How long it took to kill a rare mob you spawned |
+| **Sphinx Solver** | Solves the Sphinx questions. The Sphinx Answer key clicks the answer (use at your own risk) |
+
+### Diana Guide
+
+`/sboguide` opens the Diana guide next to your own gear: Magic Find and Tracking sources with prices, attributes, pet rules, loadouts and tips. It shows what you still miss.
+
+### Party Finder
+
+Open it with `/sbopf`. Its settings are inside the party finder window.
+
+| Feature | Description |
+|---------|-------------|
+| **Party Categories** | Diana, Kuudra and more from the SBO server, each with its own requirements |
+| **Auto Invite** | Auto-invites players who meet your requirements |
+| **Auto Requeue** | Requeues after a member leaves |
+| **Auto Kick** | While your Kuudra party is queued on SBO, kicks players who join through Hypixel's party finder without meeting your requirements (off by default) |
+| **Hypixel Party Finder Offer** | After queueing a Kuudra party on Hypixel, queue it on SBO in one click or add requirements first |
+| **Buttons in Hypixel Menus** | An SBO Party Finder button in Hypixel's Kuudra party finder, its Select Tier menu and the Critter Safari entry. Right click it to hide these buttons |
+| **Party Reminders** | Chat messages for fishing events, dragons, Safari and Scatha when you seem to want a party, at most every 2 days per kind |
+| **Blocked Players** | Blocked players can't ask to join your parties and their parties are hidden. Hypixel's `/block add` and `/block remove` change the list too |
+
+### Profile Viewer
+
+`/sbopv [name]` shows the stats and items of a player. `/sbopv party` shows your whole party.
+
+### Cloud Sync
+
+`/sbocloud` syncs your SBO settings and data to the cloud and loads backups.
+
+### SBO Customizer
+
+`/sbocustomizer` changes your name look, logo, colors and player size for supporters, maintainers and moderators. Other SBO users see it in chat, the tab list and above your head.
+
+### General QOL Features
+
+| Feature | Description |
+|---------|-------------|
+| **Bobber Overlay** | Counts bobbers near you |
+| **Legion Overlay** | Counts players near you for the Legion buff |
+| **Pickup Log Overlay** | Log of picked up items |
+| **Hide Messages** | Hides Diana spam, Autopet, Implosion or Sack messages |
+| **Assume Muted** | Sends mod messages only to yourself instead of party chat |
+| **Phoenix Announcer** | On-screen alert when you drop a Phoenix pet |
+| **Fast AOTV** | Uses the Aspect of the Void faster while you hold right click |
+| **Loadout Keybinds** | Keys to equip loadouts and change pages in the `/loadouts` menu |
+| **Achievements** | SBO achievements with a pause menu button (`/sboachievements`) |
+| **What's New** | New settings are listed at the top of the settings after an update. Disable All New Settings starts them off |
+| **Toggle Everything Off** | Turns off all features for a while without losing your settings |
+
+### Chunk Cache
+
+Keeps chunks after the server unloads them and renders them up to your render distance, so arrow guesses see far away. Works in the areas you list (default Hub) or everywhere. It pauses itself while Bobby is enabled.
+
+### Custom Sounds
+
+Open `/sbosounds` to pick a sound and volume for each event. Put your own `.ogg`, `.mp3`, `.wav`, `.au`, `.aif` or `.aiff` files in `config/sbo/sounds/`.
+
+| Group | Events |
+|-------|--------|
+| Spawns | Inquisitor, Sphinx, King Minos, Manticore, Cocoon, Burrow Found |
+| Low HPs | Inquisitor, Sphinx, King Minos, Manticore |
+| Drops | Chimera, Brain Food, Looting 7, Manti-Core, Fateful Stinger, Shimmering Wool, Minos Relic, Daedalus Stick, Misc |
+
+### Themes
+
+Colors, font, window size and background blur for all SBO windows.
+
+---
+
+## Commands
+
+### SBO Commands
+
+`/sbohelp` lists them in game.
+
+| Command | Aliases | Description |
+|---------|---------|-------------|
+| `/sbo` | - | Open the SBO start screen |
+| `/sbosettings [category\|search]` | `/sboconfig`, `/sbo settings` | Open the settings |
+| `/sbohelp` | - | List all commands |
+| `/sboguis` | `/sbomoveguis`, `/sbomove` | Move the overlays |
+| `/sboresethudpositions` | - | Reset all overlay positions |
+| `/sbopf` | - | Open the Party Finder |
+| `/sborequeue` | - | Requeue your party finder party |
+| `/sbodequeue` | - | Dequeue your party finder party |
+| `/sbocheckparty` | `/sbocheckp`, `/sbocp` | Check your party members |
+| `/sbopv [name\|party]` | `/spv`, `/sboprofileviewer`, `/sbocheck`, `/sboc` | Open the profile viewer |
+| `/sboguide` | - | Open the Diana guide |
+| `/sboevents` | `/sbopastevents`, `/sbopevents`, `/sbopde` | View past Diana events |
+| `/sboachievements` | - | Open the achievements |
+| `/sbobacktrackachievements` | - | Unlock achievements you already earned |
+| `/sboresetachievements` | `/sbolockachievements` | Reset all achievements (asks first) |
+| `/sboclearburrows` | `/sbocb` | Clear all burrow waypoints |
+| `/sbodc <mf> <griffinrarity>` | `/sbodropchances` | Diana drop chances |
+| `/sbosc [tracking]` | `/sbospawnchances` | Diana spawn chances |
+| `/sbopartycommands` | `/sbopcom` | List the Diana party commands |
+| `/sboresetsession` | - | Reset the Diana session tracker |
+| `/sboresetmayortracker` | - | Reset the mayor tracker |
+| `/sboresetstatstracker` | - | Reset the stats tracker |
+| `/sboreloadstats` | - | Reload the stats from the data file |
+| `/sbolegacylook <yes\|no>` | - | Switch all trackers to the legacy look or keep the new one |
+| `/sboresetcoasession` | - | Reset the CoA session tracker |
+| `/sboresetcoaevent` | - | Reset the CoA event tracker |
+| `/sbosounds` | - | Open the custom sounds window |
+| `/sbotestmedalclip [drop\|all]` | `/sbomedaltest` | Test Medal clip saving |
+| `/sbocloud` | - | Open Cloud Sync |
+| `/sbocustomizer` | - | Open the SBO Customizer |
+| `/sboinforeport` | - | Send your SBO settings and mods that break SBO features to the SBO team |
+| `/sboKey [key]` | `/sbokey` | Set your SBO key |
+| `/sboClearKey` | - | Clear your SBO key |
+
+### Party Commands
+
+Turn them on in the **Party Commands** settings. Use them in party chat.
+
+| Command | Description |
+|---------|-------------|
+| `!w` / `!warp` | Warp the party |
+| `!allinv` / `!allinvite` | Turn on all invite |
+| `!transfer [player]` | Transfer the party (to the sender if no player is given) |
+| `!promote [player]` / `!demote [player]` | Promote or demote a member |
+| `!carrot` | Ask for a carrot |
+| `!time` | Send your time |
+| `!tps` | Send the server TPS |
+
+Diana party commands (need the Diana tracker):
+
+| Command | Description |
+|---------|-------------|
+| `!chim`, `!chimls`, `!stick`, `!relic`, `!feathers` | Drop counts |
+| `!inq`, `!king` (and `ls` variants like `!inqls`) | Rare mob counts |
+| `!profit`, `!playtime`, `!mobs`, `!burrows`, `!mf` | Event stats |
+| `!stats <playername>` | Stats of a player |
+| `!since <chim\|chimls\|relic\|stick\|inq\|king\|manti\|core\|corels\|wool\|woolls>` | Mobs since the last drop or spawn |
+
+---
+
+## Keybinds
+
+Set them in the **Keybinds** category of the SBO settings. All are unbound by default.
+
+| Keybind | Description |
+|---------|-------------|
+| **Guess Warp** | Warp to the closest warp to your guess or burrow |
+| **Rare Mob Warp** | Warp to the closest warp to the last shared rare mob |
+| **General Warp** | Warp to the rare mob if there is one, otherwise to the guess |
+| **Send Coordinates** | Send your coordinates in chat |
+| **Sphinx Answer** | Click the correct Sphinx answer (use at your own risk) |
+| **Clear Rare Mob and World Waypoints** | Remove every rare mob and world waypoint |
+| **Diana Guide** | Open the Diana guide |
+| **Loadout keys** | Next page, previous page and loadouts 1 to 12 in the `/loadouts` menu |
+
+---
+
+## Configuration
+
+- **Config Location**: `config/sbo/`, settings and themes there are the same for every Minecraft account
+- **Account Data**: `config/sbo/<account UUID>/`, trackers and the rest of the data of each Minecraft account
+- **Sounds Folder**: `config/sbo/sounds/`
+- **Old Files**: `config/sbo/migration-backups/`, the files of older SBO versions as a zip, with a README on how to go back
+- **Overlays**: move them with `/sboguis`
+
+All settings are in:
+- `/sbo` or `/sbosettings`
+- Mod Menu → SBO
 
 ---
 
@@ -101,6 +333,6 @@ For help, bug reports, or feature requests, please join our [Discord](https://di
 
 ---
 
-This mod is actively maintained—your feedback and contributions are welcome!
+This mod is actively maintained. Feedback and contributions are welcome, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ---

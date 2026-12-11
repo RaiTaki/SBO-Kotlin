@@ -1,57 +1,82 @@
 package net.sbo.mod.general
 
-import net.minecraft.text.HoverEvent
-import net.sbo.mod.SBOKotlin.mc
-import net.sbo.mod.diana.DianaTracker
-import net.sbo.mod.settings.categories.QOL
-import net.sbo.mod.utils.Helper
-import net.sbo.mod.utils.events.Register
-import net.sbo.mod.utils.game.World
+import net.minecraft.network.chat.HoverEvent
+import net.sbo.mod.SBO.mc
+import net.sbo.mod.diana.tracker.Tracker
 import net.sbo.mod.utils.data.Item
+import net.sbo.mod.utils.events.Register
 import net.sbo.mod.utils.events.annotations.SboEvent
 import net.sbo.mod.utils.events.impl.game.InventorySlotUpdateEvent
-import net.sbo.mod.utils.overlay.Overlay
-import net.sbo.mod.utils.overlay.OverlayExamples
-import net.sbo.mod.utils.overlay.OverlayTextLine
+import net.sbo.mod.utils.events.impl.game.TickEvent
+import net.sbo.mod.utils.events.impl.game.WorldChangeEvent
+import net.sbo.mod.utils.game.World
+import net.sbo.mod.utils.overlay.*
+import java.util.concurrent.TimeUnit
 import java.util.regex.Pattern
+import net.sbo.mod.diana.DianaState
+import net.sbo.mod.utils.game.InventoryUtils
+import net.sbo.mod.utils.game.ScoreBoard
+import net.sbo.mod.utils.events.annotations.SboModule
+import net.sbo.mod.settings.categories.ChatSettings
+import net.sbo.mod.settings.categories.Tools
 
+@SboModule
 object Pickuplog {
+    private val OVERLAY_LINE_LIFETIME_NANOS = TimeUnit.SECONDS.toNanos(6)
+
     data class OverlayLineData(var amount: Int, val name: String, var modified: Long)
 
     private var oldPurse: Long = 0L
     private var newPurse: Long = 0L
+    private var inventoryDirty = false
 
-    private var oldInventory = mutableMapOf<String, Item>()
-    private var newInventory = mutableMapOf<String, Item>()
+    private var oldInventory = emptyMap<String, Item>()
+    private var newInventory = emptyMap<String, Item>()
 
-    private val regex = Regex("""\+([\d,]+) ([^(]+)""")
+    private val regex = Regex("""([+-])([\d,]+) ([^(]+)""")
 
-    private val overlay: Overlay = Overlay("pickuplog", 5f, 5f, 1f, listOf("Chat screen", "Crafting"), OverlayExamples.pickupLogExample)
+    private val overlay: Overlay = Overlay("pickuplog", 5f, 5f,
+        allowedScreens = listOf(CHAT_SCREEN_FILTER, CRAFTING_PLAYER_INVENTORY_FILTER),
+        exampleView = OverlayExamples.pickupLogExample
+    )
 
     private val itemsShowAdded: MutableList<MutableMap<String, OverlayLineData>> = mutableListOf()
     private val itemsShowRemoved: MutableList<MutableMap<String, OverlayLineData>> = mutableListOf()
 
     fun init() {
         overlay.init()
-        overlay.setCondition { QOL.pickuplogOverlay }
+        overlay.setLabel("Pickup Log", "PL")
+        overlay.setCondition { Tools.pickuplogOverlay }
 
-        Register.onChatMessageCancable(Pattern.compile("(.*?) item(.*?) (.*?)", Pattern.DOTALL)) { message, matchResult ->
+        Register.onTick {
+            if (!inventoryDirty) return@onTick
+            inventoryDirty = false
+            updateInventorySnapshot()
+        }
+
+        Register.onChatMessageCancelable(
+            Pattern.compile("""^.*Sacks.*\s+(?:§.)?[+-][\d,]+(?:§.)* items?(?:§.)*[.,].*\(Last \d+s\.\)(?:§.)*$""")
+        ) { message, _ ->
             var cancel = true
-            if (World.isInSkyblock() && matchResult.group(1).contains("Sacks")) {
+            if (World.isInSkyblock()) {
+                val added = mutableMapOf<String, Int>()
+                val removed = mutableMapOf<String, Int>()
                 message.siblings.forEach { part ->
-                    if (part.string.contains(" item")) {
+                    if (" item" in part.string) {
                         val hover = part.style.hoverEvent
                         if (hover is HoverEvent.ShowText) {
                             val plain = hover.value().string
                             regex.findAll(plain).forEach { match ->
-                                val amount = match.groupValues[1].replace(",", "")
-                                val item = match.groupValues[2].trim()
-                                DianaTracker.trackWithSacksMessage(item, amount.toInt())
+                                val amount = match.groupValues[2].replace(",", "").toInt()
+                                val item = match.groupValues[3].trim()
+                                val target = if (match.groupValues[1] == "+") added else removed
+                                target.merge(item, amount, Int::plus)
                             }
                         }
-                        cancel = !QOL.hideSacksMSG
+                        cancel = ChatSettings.HiddenMessage.SACKS !in ChatSettings.hideMessages
                     }
                 }
+                Tracker.trackWithSacksMessage(added, removed)
             }
             cancel
         }
@@ -59,9 +84,20 @@ object Pickuplog {
 
     @SboEvent
     fun onInventorySlotUpdate(event: InventorySlotUpdateEvent) {
-        if (mc.player == null || !World.isInSkyblock() || World.getWorld() == "None") return
-        newInventory = Helper.readPlayerInv()
-        newPurse = Helper.getPurse()
+        inventoryDirty = true
+    }
+
+    // Unsacked claws and enchanted gold still need inventory tracking while hunting.
+    private fun shouldTrackInventoryChanges(): Boolean = Tools.pickuplogOverlay || DianaState.hasSpade && World.isInHub()
+
+    private fun updateInventorySnapshot() {
+        if (mc.player == null || !World.isInSkyblock() || World.isNone() || !shouldTrackInventoryChanges()) {
+            oldInventory = emptyMap()
+            return
+        }
+
+        newInventory = InventoryUtils.readPlayerInv()
+        newPurse = ScoreBoard.getPurse()
         if (oldInventory.isEmpty()) {
             oldInventory = newInventory
             oldPurse = newPurse
@@ -73,10 +109,27 @@ object Pickuplog {
         updateOverlay()
     }
 
-    fun compareInventory() {
+    @SboEvent
+    fun onWorldChange(event: WorldChangeEvent) {
+        itemsShowAdded.clear()
+        itemsShowRemoved.clear()
+        oldInventory = emptyMap()
+        newInventory = emptyMap()
+        oldPurse = 0L
+        newPurse = 0L
+        inventoryDirty = false
+        overlay.setLines(emptyList())
+    }
+
+    @SboEvent
+    fun onTick(event: TickEvent) {
+        updateOverlay()
+    }
+
+    private fun compareInventory() {
         val purseChange = newPurse - oldPurse
         if (purseChange != 0L) {
-            DianaTracker.trackScavengerCoins(purseChange)
+            Tracker.trackScavengerCoins(purseChange)
         }
 
         val newItems = mutableListOf<Item>()
@@ -88,7 +141,7 @@ object Pickuplog {
                 newItems.add(newItem)
             } else if (newItem.count != oldItem.count) {
                 val countChange = newItem.count - oldItem.count
-                changedItemCounts.add(Pair(newItem, countChange))
+                changedItemCounts.add(newItem to countChange)
             }
         }
 
@@ -101,17 +154,15 @@ object Pickuplog {
 
         for (item in newItems) {
             refreshOverlay(item.itemId, item.name, item.count)
-            if (item.itemUUID != "") {
-//                DianaTracker.trackWithPickuplog(item)
-            } else {
-                DianaTracker.trackWithPickuplogStackable(item, item.count)
+            if (item.itemUUID.isEmpty()) {
+                Tracker.trackWithPickuplogStackable(item, item.count)
             }
         }
 
         for ((item, countChange) in changedItemCounts) {
             refreshOverlay(item.itemId, item.name, countChange)
             if (countChange > 0) {
-                DianaTracker.trackWithPickuplogStackable(item, countChange)
+                Tracker.trackWithPickuplogStackable(item, countChange)
             }
         }
 
@@ -122,8 +173,8 @@ object Pickuplog {
         }
     }
 
-    fun refreshOverlay(itemId: String, name: String, amount: Int) {
-        val currentTime = System.currentTimeMillis()
+    private fun refreshOverlay(itemId: String, name: String, amount: Int) {
+        val currentTime = System.nanoTime()
         if (amount > 0) {
             val existingItem = itemsShowAdded.find { it.containsKey(itemId) }?.get(itemId)
             if (existingItem != null) {
@@ -144,14 +195,14 @@ object Pickuplog {
         updateOverlay()
     }
 
-    fun updateOverlay() {
-        val currentTime = System.currentTimeMillis()
+    private fun updateOverlay() {
+        val currentTime = System.nanoTime()
         val lines = mutableListOf<OverlayTextLine>()
 
         val newAddedList = mutableListOf<MutableMap<String, OverlayLineData>>()
         itemsShowAdded.forEach { map ->
             val (_, data) = map.entries.first()
-            if (currentTime - data.modified <= 6000) {
+            if (currentTime - data.modified <= OVERLAY_LINE_LIFETIME_NANOS) {
                 newAddedList.add(map)
                 lines.add(OverlayTextLine("§a+ ${data.amount}x §r${data.name}"))
             }
@@ -162,7 +213,7 @@ object Pickuplog {
         val newRemovedList = mutableListOf<MutableMap<String, OverlayLineData>>()
         itemsShowRemoved.forEach { map ->
             val (_, data) = map.entries.first()
-            if (currentTime - data.modified <= 6000) {
+            if (currentTime - data.modified <= OVERLAY_LINE_LIFETIME_NANOS) {
                 newRemovedList.add(map)
                 lines.add(OverlayTextLine("§c- ${-data.amount}x §r${data.name}"))
             }

@@ -1,132 +1,330 @@
 package net.sbo.mod.utils
 
+import javazoom.jl.player.JavaSoundAudioDevice
+import com.google.gson.JsonParser
+import javazoom.jl.player.Player
 import net.fabricmc.loader.api.FabricLoader
-import net.minecraft.SharedConstants
-import net.minecraft.client.sound.PositionedSoundInstance
-import net.minecraft.resource.ResourceType
-import net.minecraft.sound.SoundEvent
-import net.minecraft.util.Identifier
-import net.sbo.mod.SBOKotlin.MOD_ID
-import net.sbo.mod.SBOKotlin.mc
-import net.sbo.mod.utils.chat.Chat
+import net.sbo.mod.openPath
+import net.sbo.mod.SBO.MOD_ID
+import net.sbo.mod.SBO.logger
+import net.sbo.mod.utils.data.DataManager
+import net.sbo.mod.utils.data.SboFolder
+import net.sbo.mod.utils.game.World
 import java.io.File
+import java.io.FileInputStream
+import java.lang.invoke.MethodHandles
+import java.lang.invoke.VarHandle
+import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.Semaphore
+import javax.sound.sampled.*
+import kotlin.math.log10
+import net.sbo.mod.utils.events.annotations.SboModule
 
+@SboModule
 object SoundHandler {
-    private val soundDir: File
-    private val generatedPackDir: File
+    val SUPPORTED_EXTENSIONS = setOf(".ogg", ".mp3", ".wav", ".au", ".aif", ".aiff")
+    private const val SOUND_DIR_PATH = "config/sbo/sounds"
+    @Volatile
+    private var availableSoundsWithExt: List<String> = emptyList()
 
-    init {
-        val modConfigDir = File(FabricLoader.getInstance().configDir.toFile(), "SBO").apply { mkdirs() }
-        soundDir = File(modConfigDir, "sounds").apply { mkdirs() }
+    // Up to 3 running and 17 queued tasks; for a total of 20.
+    private const val AUDIO_THREAD_COUNT = 3
+    private const val MAX_QUEUED_SOUNDS = 17
 
-        val packsDir = File(FabricLoader.getInstance().gameDir.toFile(), "resourcepacks").apply { mkdirs() }
-        generatedPackDir = File(packsDir, "SBO Custom Sounds Data Pack").apply { mkdirs() }
-    }
+    // Up to 9 sounds actively playing at the same time. Above this, the rest block until one of current ones finish.
+    private const val MAX_ACTIVE_PLAYBACKS = 9
+    private val ACTIVE_PLAYBACKS = Semaphore(MAX_ACTIVE_PLAYBACKS)
 
-    private fun safeName(base: String): String {
-        val b = base.lowercase()
-        val sb = StringBuilder(b.length)
-        for (ch in b) {
-            when (ch) {
-                in 'a'..'z', in '0'..'9', '_', '-', '.', '/' -> sb.append(ch)
-                ' ' -> sb.append('_')
-                else -> sb.append('_')
+    // Thread pool for audio processing - bounded and daemon threads
+    private val AUDIO_EXECUTOR = ThreadPoolExecutor(
+        AUDIO_THREAD_COUNT,
+        AUDIO_THREAD_COUNT,
+        0L,
+        TimeUnit.MILLISECONDS,
+        ArrayBlockingQueue(MAX_QUEUED_SOUNDS),
+        { r ->
+            Thread(r, "sbo-audio-thread").apply {
+                isDaemon = true
+                priority = Thread.MAX_PRIORITY // audio processing needs significiantly more priority than other tasks for less latency
             }
-        }
-        return sb.toString()
-    }
+        },
+        ThreadPoolExecutor.AbortPolicy()
+    )
 
-    private fun currentResourcePackFormat(): Int {
-        return try {
-            //#if MC >= 1.21.7
-            //$$ SharedConstants.getGameVersion().packVersion(ResourceType.CLIENT_RESOURCES)
-            //#else
-            SharedConstants.getGameVersion().getResourceVersion(ResourceType.CLIENT_RESOURCES)
-            //#endif
-        } catch (_: Throwable) {
-            48
-        }
-    }
-
+    /**
+     * Initializes sound system: extracts built-in sounds and scans for available sounds.
+     */
     fun init() {
-        runCatching {
-            val urls = SoundHandler::class.java.classLoader.getResources("assets/$MOD_ID/sounds")
-            while (urls.hasMoreElements()) {
-                val resource = urls.nextElement()
-                val dir = File(resource.path)
-                val files = dir.listFiles { f -> f.isFile && f.extension.equals("ogg", ignoreCase = true) } ?: emptyArray()
-                files.forEach { file ->
-                    val target = File(soundDir, "${safeName(file.nameWithoutExtension)}.ogg")
-                    if (!target.exists()) runCatching { file.copyTo(target, overwrite = false) }
-                }
-            }
-        }
+        File(SOUND_DIR_PATH).mkdirs()
+        migrateMasterVolume()
+        // Defer the expensive operations to avoid blocking game startup
+        AUDIO_EXECUTOR.execute {
+            runCatching { extractBuiltInSounds() }
+                .onFailure { logger.error("[$MOD_ID] Failed to extract built-in sounds", it) }
 
-        val assetsSoundsDir = File(generatedPackDir, "assets/$MOD_ID/sounds").apply { mkdirs() }
-        val oggFiles = soundDir.listFiles { f -> f.isFile && f.extension.equals("ogg", ignoreCase = true) }?.toList() ?: emptyList()
-        val names = mutableListOf<String>()
-        oggFiles.forEach { src ->
-            val name = safeName(src.nameWithoutExtension)
-            names += name
-            src.copyTo(File(assetsSoundsDir, "$name.ogg"), overwrite = true)
+            scanUserSounds()
         }
-
-        val soundsJsonFile = File(generatedPackDir, "assets/$MOD_ID/sounds.json")
-        val json = buildString {
-            append("{\n")
-            names.forEachIndexed { i, name ->
-                append("  \"$name\": { \"sounds\": [ { \"name\": \"$MOD_ID:$name\", \"stream\": true } ] }")
-                if (i < names.size - 1) append(",\n") else append("\n")
-            }
-            append("}\n")
-        }
-        soundsJsonFile.writeText(json)
-
-        val packFormat = currentResourcePackFormat()
-        val packMcmeta = File(generatedPackDir, "pack.mcmeta")
-        packMcmeta.writeText(
-            """
-            {
-              "pack": {
-                "description": "SBO Custom Sounds",
-                "pack_format": $packFormat,
-                "supported_formats": {
-                  "resource": [1, 999]
-                }
-              }
-            }
-            """.trimIndent()
-        )
-        writePackIcon()
-        println("[$MOD_ID] Generated dynamic soundpack at: ${generatedPackDir.absolutePath}")
     }
 
-    private fun writePackIcon() {
-        val target = File(generatedPackDir, "pack.png")
-        val resPath = "assets/$MOD_ID/icon.png"
-        val stream = SoundHandler::class.java.classLoader.getResourceAsStream(resPath)
-        if (stream != null) {
-            runCatching {
-                stream.use { input ->
-                    target.outputStream().use { output ->
-                        input.copyTo(output)
+    private var legacyMasterVolume: Float? = null
+
+    // Must run before the config registers, ResourcefulConfig drops the old option from config.jsonc
+    fun readLegacyMasterVolume() {
+        val config = SboFolder.shared.resolve("config.jsonc").toFile()
+        legacyMasterVolume = runCatching {
+            JsonParser.parseString(config.readText()).asJsonObject
+                .getAsJsonObject("Customization")?.get("masterVolume")?.asFloat
+        }.getOrNull()
+    }
+
+    private fun migrateMasterVolume() {
+        val settings = DataManager.soundSettingsData
+        if (settings.masterVolumeMigrated) return
+        legacyMasterVolume?.let { settings.masterVolume = it.coerceIn(0f, 1f) }
+        settings.masterVolumeMigrated = true
+        settings.save()
+    }
+
+    private fun acquirePlaybackPermit(): Boolean {
+        return try {
+            ACTIVE_PLAYBACKS.acquire()
+            true
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+    }
+
+    private fun releasePlaybackPermit(released: AtomicBoolean) {
+        if (released.compareAndSet(false, true)) {
+            ACTIVE_PLAYBACKS.release()
+        }
+    }
+
+    fun openSoundFolder() {
+        val directory = File(SOUND_DIR_PATH).apply { mkdirs() }
+        runCatching { openPath(directory.toPath()) }.onFailure { logger.error("[$MOD_ID] Failed to open the sound folder", it) }
+    }
+
+    /**
+     * Returns available sounds with their file extensions (e.g., "sound.mp3", "music.ogg")
+     */
+    fun getAvailableSoundsWithExt(): List<String> {
+        scanUserSounds() // Update to avoid the user having to restart minecraft to see his added sound
+        return availableSoundsWithExt
+    }
+
+    /**
+     * Plays a custom sound.
+     * @param sound Sound name (extension optional, .ogg assumed if missing)
+     * @param volume Volume level (0-1), combined with master volume
+     */
+    fun playCustomSound(sound: String, volume: Float) {
+        if (sound.isEmpty() || !World.isInSkyblock()) return
+
+        // Combine per-sound volume (0-1) with global master volume
+        val volumePercent = (volume * DataManager.soundSettingsData.masterVolume).coerceIn(0f, 1f)
+
+        if (volumePercent == 0f) return
+
+        // Assume .ogg if no extension provided
+        val soundFile = if (SUPPORTED_EXTENSIONS.none { sound.endsWith(it, ignoreCase = true) }) "$sound.ogg" else sound
+
+        val file = File(SOUND_DIR_PATH, soundFile)
+        if (!file.exists()) {
+            logger.warn("[$MOD_ID] Sound file not found: ${file.absolutePath}")
+            return
+        }
+
+        submitAudioTask(file, volumePercent, soundFile.endsWith(".mp3", ignoreCase = true))
+    }
+
+    private fun submitAudioTask(file: File, volumePercent: Float, isMp3: Boolean) {
+        try {
+            // Dispatch to appropriate player using thread pool
+            AUDIO_EXECUTOR.execute {
+                if (isMp3) {
+                    playMp3WithVolume(file, volumePercent)
+                } else {
+                    playStandardAudio(file, volumePercent)
+                }
+            }
+        } catch (e: RejectedExecutionException) {
+            logger.error("[$MOD_ID] Audio queue is full; dropping sound: ${file.name}", e)
+        }
+    }
+
+    /** Extracts built-in sounds from the mod JAR to the config directory */
+    private fun extractBuiltInSounds() {
+        val modContainer = FabricLoader.getInstance().getModContainer(MOD_ID).orElse(null) ?: run {
+            logger.warn("[$MOD_ID] Could not locate mod container; built-in sounds will not be extracted.")
+            return
+        }
+
+        for (root in modContainer.rootPaths) {
+            val sounds = root.resolve("assets/$MOD_ID/sounds")
+            if (!Files.exists(sounds)) continue
+
+            Files.walk(sounds).use { stream ->
+                stream.filter(Files::isRegularFile)
+                    .filter { it.fileName.toString().endsWith(".ogg") }
+                    .forEach { source ->
+                        val sound = source.fileName.toString()
+                        val target = File(SOUND_DIR_PATH, sound).toPath()
+                        if (!Files.exists(target)) {
+                            runCatching {
+                                Files.copy(source, target)
+                            }.onFailure {
+                                logger.error("[$MOD_ID] Failed to extract built-in sound: $sound", it)
+                            }
+                        }
+                    }
+            }
+        }
+    }
+
+    private fun scanUserSounds() {
+        availableSoundsWithExt = File(SOUND_DIR_PATH).listFiles()
+            ?.asSequence()
+            ?.filter { it.isFile && SUPPORTED_EXTENSIONS.any { ext -> it.name.endsWith(ext, ignoreCase = true) } }
+            ?.map { it.name }
+            ?.sorted()
+            .orEmpty()
+            .toList()
+    }
+
+    /** Converts linear volume (0-1) to decibels for audio control */
+    private fun volumeToDecibels(volume: Float): Float {
+        if (volume <= 0.0001f) return -96f // Avoid log10(0)
+        return (20 * log10(volume.toDouble())).toFloat()
+    }
+
+    /** Plays standard audio formats (.ogg, .wav, .au, .aif, .aiff) */
+    private fun playStandardAudio(file: File, volumePercent: Float) {
+        if (!acquirePlaybackPermit()) return
+
+        val permitReleased = AtomicBoolean()
+
+        val clip = try {
+            AudioSystem.getClip()
+        } catch (e: Exception) {
+            releasePlaybackPermit(permitReleased)
+            logger.error("[$MOD_ID] Failed to initialize audio playback: ${file.name}", e)
+            return
+        }
+
+        val listener = object : LineListener {
+            override fun update(event: LineEvent) {
+                if (event.type == LineEvent.Type.STOP) {
+                    clip.removeLineListener(this)
+
+                    try {
+                        clip.close()
+                    } catch (e: Exception) {
+                        logger.error("[$MOD_ID] Failed to close audio clip: ${file.name}", e)
+                    } finally {
+                        releasePlaybackPermit(permitReleased)
                     }
                 }
-            }.onFailure {
-                println("[$MOD_ID] Failed to write pack icon: ${it.message}")
             }
-        } else {
-            println("[$MOD_ID] Pack icon not found at $resPath")
+        }
+
+        try {
+            AudioSystem.getAudioInputStream(file).use { inputStream ->
+                val stream = if (inputStream.format.encoding == AudioFormat.Encoding.PCM_SIGNED) {
+                    inputStream
+                } else {
+                    val decodedFormat = AudioFormat(
+                        AudioFormat.Encoding.PCM_SIGNED,
+                        inputStream.format.sampleRate,
+                        16,
+                        inputStream.format.channels,
+                        inputStream.format.channels * 2,
+                        inputStream.format.sampleRate,
+                        false
+                    )
+                    AudioSystem.getAudioInputStream(decodedFormat, inputStream)
+                }
+
+                // Clip.open() preloads the audio data, so the stream can be closed immediately
+                if (stream === inputStream) {
+                    clip.open(stream)
+                } else {
+                    stream.use { clip.open(it) }
+                }
+            }
+
+            if (clip.isControlSupported(FloatControl.Type.MASTER_GAIN)) {
+                val gain = clip.getControl(FloatControl.Type.MASTER_GAIN) as FloatControl
+                gain.value = volumeToDecibels(volumePercent)
+            }
+
+            // Close the clip and release its permit once playback stops
+            clip.addLineListener(listener)
+            clip.start()
+        } catch (e: Exception) {
+            clip.removeLineListener(listener)
+            runCatching { clip.close() }.onFailure(e::addSuppressed)
+            releasePlaybackPermit(permitReleased)
+            logger.error("[$MOD_ID] Failed to play audio file: ${file.name}", e)
         }
     }
 
-    fun playCustomSound(sound: String, volume: Float, pitch: Float = 1f) {
-        val packManager = mc.resourcePackManager
-        val packId = "file/SBO Custom Sounds Data Pack"
-        val id = Identifier.of(MOD_ID, sound.lowercase())
-        val event = SoundEvent.of(id)
+    /** Plays MP3 with volume control via custom audio device */
+    private fun playMp3WithVolume(file: File, volumePercent: Float) {
+        if (!acquirePlaybackPermit()) return
 
-        if (!packManager.enabledIds.contains(packId) && sound.isNotEmpty()) Chat.chat("§6[SBO] §cCustom sound pack is not enabled. Please enable it in the resource packs menu.")
-        mc.soundManager.play(PositionedSoundInstance.master(event, pitch, volume))
+        try {
+            FileInputStream(file).use { fileStream ->
+                val player = Player(fileStream, createVolumeAdjustedAudioDevice(volumePercent))
+
+                AutoCloseable { player.close() }.use {
+                    player.play()
+                }
+            }
+        } catch (e: Exception) {
+            logger.error("[$MOD_ID] Failed to play MP3 sound: ${file.name}", e)
+        } finally {
+            ACTIVE_PLAYBACKS.release()
+        }
+    }
+
+    private val JAVA_SOUND_SOURCE_HANDLE: VarHandle = run {
+        val lookup = MethodHandles.privateLookupIn(JavaSoundAudioDevice::class.java, MethodHandles.lookup())
+
+        lookup.findVarHandle(JavaSoundAudioDevice::class.java, "source", SourceDataLine::class.java)
+    }
+
+    /** Creates a custom audio device that applies volume adjustment */
+    private fun createVolumeAdjustedAudioDevice(volumePercent: Float): JavaSoundAudioDevice {
+        val loggedFailure = AtomicBoolean()
+
+        return object : JavaSoundAudioDevice() {
+            override fun writeImpl(samples: ShortArray, offs: Int, len: Int) {
+                super.writeImpl(samples, offs, len)
+
+                runCatching {
+                    val sourceLine = JAVA_SOUND_SOURCE_HANDLE.get(this) as? SourceDataLine
+
+                    if (sourceLine != null && sourceLine.isControlSupported(FloatControl.Type.MASTER_GAIN)) {
+                        val gain = sourceLine.getControl(FloatControl.Type.MASTER_GAIN) as FloatControl
+                        val targetGain = volumeToDecibels(volumePercent)
+
+                        if (gain.value != targetGain) {
+                            gain.value = targetGain
+                        }
+                    }
+                }.onFailure {
+                    if (loggedFailure.compareAndSet(false, true)) {
+                        logger.error("[$MOD_ID] Failed to adjust audio volume", it)
+                    }
+                }
+            }
+        }
     }
 }

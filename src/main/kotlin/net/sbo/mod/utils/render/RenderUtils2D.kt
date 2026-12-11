@@ -1,36 +1,22 @@
 package net.sbo.mod.utils.render
 
-import net.minecraft.client.MinecraftClient
-import net.minecraft.client.font.TextRenderer
-import net.minecraft.client.gui.DrawContext
-import net.minecraft.text.Text
+import net.minecraft.client.gui.Font
+import net.minecraft.client.gui.GuiGraphicsExtractor
+import net.minecraft.client.gui.screens.inventory.tooltip.ClientTooltipComponent
+import net.minecraft.client.gui.screens.inventory.tooltip.DefaultTooltipPositioner
+import net.minecraft.network.chat.Component
 
 object RenderUtils2D {
     fun drawHoveringString(
-        drawContext: DrawContext,
+        drawContext: GuiGraphicsExtractor,
         text: String,
         x: Double,
         y: Double,
-        textRenderer: TextRenderer,
-        scale: Float = 1.0f,
-        padding: Int = 2
+        textRenderer: Font,
     ) {
         if (text.isEmpty()) return
 
-        val textLines = text.split("\n").map { Text.of(it) }
-
-        //#if MC >= 1.21.7
-        //$$ drawContext.matrices.pushMatrix()
-        //#else
-        drawContext.matrices.push()
-        //#endif
-
-        drawContext.drawTooltip(textRenderer, textLines, x.toInt(), y.toInt())
-
-        //#if MC >= 1.21.7
-        //$$ drawContext.matrices.popMatrix()
-        //#else
-        drawContext.matrices.pop()
-        //#endif
+        val textLines = text.split("\n").map { Component.nullToEmpty(it) }
+        drawContext.tooltip(textRenderer, textLines.asSequence().map { it.visualOrderText }.map { ClientTooltipComponent.create(it) }.toList(), x.toInt(), y.toInt(), DefaultTooltipPositioner.INSTANCE, null)
     }
 }

@@ -1,74 +1,45 @@
 package net.sbo.mod.settings
 
-import com.teamresourceful.resourcefulconfig.api.types.options.TranslatableValue
-import com.teamresourceful.resourcefulconfigkt.api.ConfigKt
-import net.minecraft.util.Util
-import net.sbo.mod.SBOKotlin
-import net.sbo.mod.settings.categories.General
-import net.sbo.mod.settings.categories.Diana
-import net.sbo.mod.settings.categories.PartyCommands
-import net.sbo.mod.settings.categories.Customization
-import net.sbo.mod.settings.categories.QOL
-import net.sbo.mod.settings.categories.Credits
-import net.sbo.mod.settings.categories.Debug
-import net.sbo.mod.settings.categories.PartyFinder
+import com.google.gson.JsonObject
+import net.sbo.mod.SBO
+import net.sbo.mod.config.Config
+import net.sbo.mod.settings.categories.*
+import net.sbo.mod.utils.data.DataManager
 
-object Settings : ConfigKt("sbo/config") {
-    override val name: TranslatableValue
-        get() = Literal("SBO ${SBOKotlin.version}")
-    override val description = Literal("Mod for the Mythological Ritual event in hypixel skyblock and custom partyfinder")
+object Settings : Config("config") {
+    override val name: String
+        get() = "SBO ${SBO.version} for MC ${SBO.mcVersion}"
+    override val description = "Diana and the SBO Party Finder for Hypixel Skyblock, plus trackers and QOL features."
+    override val version: Int get() = SettingsMigration.VERSION
 
     init {
-        separator {
-            title = "Welcome to Skyblock Overhaul!"
-            description = "Made by D4rkSwift/RolexDE and contributors."
-        }
-
-        button {
-            title = "Github"
-            description = "Opens the GitHub releases page"
-            text = "Open"
-            onClick {
-                Util.getOperatingSystem().open("https://github.com/SkyblockOverhaul/SBO-Kotlin/releases")
-            }
-        }
-
-        button {
-            title = "Discord"
-            description = "Get support and updates on Discord"
-            text = "Join"
-            onClick {
-                Util.getOperatingSystem().open("https://discord.gg/QvM6b9jsJD")
-            }
-        }
-
-        button {
-            title = "Patreon"
-            description = "Support our development and keep the server running ☕"
-            text = "Support"
-            onClick {
-                Util.getOperatingSystem().open("https://www.patreon.com/Skyblock_Overhaul")
-            }
-        }
-
-        button {
-            title = "Website"
-            description = "Explore our website for tracking Magic Find upgrades"
-            text = "Visit"
-            onClick {
-                Util.getOperatingSystem().open("https://skyblockoverhaul.com/")
-            }
-        }
-
+        // Changes also go into the saved config that was saved or loaded last in the settings
+        autosaveTo = { DataManager.sboData.configName }
+        category(Burrows)
+        category(Spade)
+        category(Warps)
+        category(RareMobs)
+        category(Trackers)
+        category(Drops)
+        category(ChatSettings)
+        category(Tools)
+        category(Performance)
         category(General)
-        category(Diana)
-        category(PartyCommands)
-        category(Customization)
-        category(PartyFinder)
-        category(QOL)
+        category(Privacy)
+        category(Keybinds)
+        category(Themes)
         category(Debug)
-        category(Credits)
+        useMasterToggle(General::toggleEverythingOff)
     }
 
-    fun save() = SBOKotlin.settings.save()
+    // The Party Finder category moved into the party finder window, PartyFinderManager takes its old values over once
+    var legacyPartyFinder: JsonObject? = null
+
+    override fun upgrade(json: JsonObject) = SettingsMigration.migrate(json)
+
+    override fun load(json: JsonObject) {
+        SettingsMigration.migrate(json)
+        super.load(json)
+        legacyPartyFinder = (json.get("Party Finder") ?: json.get("PartyFinder")) as? JsonObject
+    }
 }
